@@ -85,6 +85,12 @@ jobs:
                 git add -- "$f"
                 echo "take upstream, version set below: $f"
                 ;;
+              # 编译期兜底的版本名，必须与 pubspec 同步；取上游后由 Set version 统一。
+              app/lib/state/app_info.dart)
+                git checkout --theirs -- "$f"
+                git add -- "$f"
+                echo "take upstream, fallback synced below: $f"
+                ;;
               # 上游这处 onError 参数名仍是 `__`，会触发 unnecessary_underscores
               # 让 dsh_remote 的 dart analyze 失败；取上游改动后就地修掉。
               packages/dsh_remote/lib/src/dsh_web.dart)
