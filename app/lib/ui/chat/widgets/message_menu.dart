@@ -6,8 +6,8 @@
 // with the picture as the preview.
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../common/app_sheet.dart';
 import '../../settings/settings_widgets.dart' show SettingsTile;
@@ -81,7 +81,7 @@ Future<MessageAction?> showMessageMenu(
   required List<MessageAction> actions,
   List<MenuGroup> extra = const [],
 }) {
-  HapticFeedback.mediumImpact();
+  Feel.press();
   final ordered = [
     for (final action in MessageAction.values)
       if (actions.contains(action)) action,
@@ -131,7 +131,7 @@ Future<ImageAction?> showImageMenu(
   String? name,
   List<ImageAction> actions = ImageAction.values,
 }) {
-  HapticFeedback.mediumImpact();
+  Feel.press();
   return showAppSheet<ImageAction>(
     context,
     isScrollControlled: true,
@@ -349,7 +349,7 @@ class _SelectTextSheetState extends State<_SelectTextSheet> {
         ),
       );
     }
-    return AdaptiveTextSelectionToolbar.buttonItems(anchors: region.contextMenuAnchors, buttonItems: items);
+    return glassSelectionToolbar(context, region.contextMenuAnchors, items);
   }
 
   @override
@@ -364,11 +364,13 @@ class _SelectTextSheetState extends State<_SelectTextSheet> {
           actions: [TextButton(onPressed: widget.onCopyAll, child: Text(l10n.chatCopyAll))],
         ),
         Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(24, 4, 24, 32),
-            child: SelectionArea(
-              onSelectionChanged: (content) => _selected = content?.plainText ?? '',
-              contextMenuBuilder: _toolbar,
+          // Scrollables inside the region participate in Flutter's edge auto-scroll.
+          child: SelectionArea(
+            selectionControls: glassSelectionControls,
+            onSelectionChanged: (content) => _selected = content?.plainText ?? '',
+            contextMenuBuilder: _toolbar,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(24, 4, 24, 32),
               child: widget.markdown
                   ? MarkdownBody(text: widget.text, selectable: false)
                   : Text(widget.text, style: AppType.chatBody(context, color: theme.colorScheme.onSurface)),

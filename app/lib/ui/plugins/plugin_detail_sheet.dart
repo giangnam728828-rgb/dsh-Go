@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../plugins/native/native_state.dart';
 import '../../plugins/seams/seams.dart' show PluginSeat, SeatPlacement, Slots, seatPlanProvider;
@@ -22,6 +23,7 @@ import '../share_code/plugin_share_sheet.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'config/plugin_config_entries.dart';
+import 'market_disclaimer.dart';
 import 'market_widgets.dart';
 import 'plugin_reload_action.dart';
 import 'native/native_plugin_section.dart';
@@ -33,9 +35,13 @@ import 'seats/plugin_web_places.dart';
 
 /// Market entry detail and the install confirmation: what it is, where it
 /// comes from, the trust warning, live progress and the one primary action.
-Future<void> showMarketPluginSheet(BuildContext context, MarketEntry entry) {
+Future<void> showMarketPluginSheet(BuildContext context, MarketEntry entry) async {
   final ownerRoute = ModalRoute.of(context);
-  return showAppSheet<void>(
+  final container = ProviderScope.containerOf(context, listen: false);
+  if (container.read(marketDisclaimerProvider).value != true) {
+    if (!await container.read(marketDisclaimerProvider.notifier).confirm(context) || !context.mounted) return;
+  }
+  await showAppSheet<void>(
     context,
     heightFactor: 0.88,
     builder: (_) => SheetNavigator(
@@ -498,7 +504,7 @@ class BundleSheet extends ConsumerWidget {
                         onTap: () => unawaited(togglePluginBundle(context, bundle, !bundle.enabled)),
                         trailing: Switch.adaptive(
                           value: bundle.enabled,
-                          onChanged: (v) => unawaited(togglePluginBundle(context, bundle, v)),
+                          onChanged: feelToggle((v) => unawaited(togglePluginBundle(context, bundle, v))),
                         ),
                       ),
                     ),

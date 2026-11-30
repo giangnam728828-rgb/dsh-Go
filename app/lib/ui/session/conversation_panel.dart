@@ -1,19 +1,21 @@
-// The side panel with a conversation open: 信息 and 插件, the shortcuts at its foot.
+// The side panel with a conversation open: 信息 and 插件, the terminal and the full page
+// beside them, the shortcuts at its foot.
 // Everything else about a conversation is on the page behind its title.
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/quick_panel_state.dart';
 import '../common/segmented_pill.dart';
 import '../shell/drawer/drawer_destination.dart';
 import '../shell/quick_panel.dart';
+import '../terminal/terminal_page.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
+import 'conversation_overview.dart' show openConversationTab;
 import 'conversation_panes.dart';
-import 'session_detail_page.dart';
 
 /// Which side is showing, and which plugin; they come back as they were left.
 class ConversationPaneController extends Notifier<String> {
@@ -66,10 +68,16 @@ class ConversationPanel extends ConsumerWidget {
               ),
               const SizedBox(width: 4),
               _Key(
+                key: const ValueKey('pane-terminal'),
+                icon: AppIcons.terminal,
+                label: l10n.hubTerminal,
+                onTap: () => Navigator.of(context).push(TerminalPage.route(sessionId)),
+              ),
+              _Key(
                 key: const ValueKey('pane-open-full'),
                 icon: AppIcons.openExternal,
                 label: l10n.shellPanelOpenFull,
-                onTap: () => SessionDetailPage.open(context, sessionId),
+                onTap: () => openConversationTab(context, sessionId, null),
               ),
             ],
           ),
@@ -167,7 +175,7 @@ class _Plugins extends ConsumerWidget {
                   label: p.label(),
                   selected: p.id == pane.id,
                   onTap: () {
-                    HapticFeedback.selectionClick();
+                    Feel.tick();
                     ref.read(conversationPluginProvider.notifier).select(p.id);
                   },
                 ),

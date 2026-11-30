@@ -11,6 +11,8 @@ Plugins install on the current host. The top of the page says **Install to: This
 
 Two tabs: **Installed** and **Plugin market**. Installed shows your plugins and **DSH official** components; some official components need **Get** to install first. Pull down or tap refresh at the top right.
 
+The first time you open the plugin market, **Plugin marketplace risks and disclaimer** comes up: third-party plugins are submitted and maintained by their developers, and being listed or passing automated checks is no official endorsement or guarantee of safety. **I’ve read this. Continue** goes in and is not asked again; **Not now** stays out, and it asks again next time.
+
 ## Install
 
 <!-- nav: commonSettings,hubPlugins,pluginsMarketTitle -->
@@ -23,6 +25,17 @@ Two tabs: **Installed** and **Plugin market**. Installed shows your plugins and 
 If build scripts block the install, **Allow scripts and retry** appears. The scripts run on the target host; review the package list, then tap **Allow and retry**.
 
 Web-only plugins are hidden by default; use the button in the market to show them.
+
+If you’re asking AI in a chat on the Android local engine to make a native plugin, say “Build it, check it, and install it on this phone.” AI can install it from the folder it creates, without packaging it or asking you to import a file.
+
+### Import from a local file (Android only)
+
+**Import from local file** appears at the top of the **Installed** tab when you’re connected to the local engine on Android and plugin installation is allowed.
+
+1. Tap the button and choose a `.tgz` file made with `npm pack`. The package’s `package.json` must declare `dsh.bundle`. ZIP files and folders aren’t supported. The limit is 32 MB compressed and 128 MB unpacked.
+2. Check the package name, version, and source. Tap **Install** only if you trust the package. The plugin code will run in the local engine on this phone. If a plugin with the same name is already installed, the import is rejected rather than overwriting it.
+
+This option isn’t available on iOS. When connected to a remote host, the app doesn’t upload plugin packages from your phone. If the host can access the file, you can install it there using DSH tools.
 
 ## Turn on or off, settings, update and uninstall
 

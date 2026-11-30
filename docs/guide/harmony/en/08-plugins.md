@@ -11,6 +11,8 @@ Plugins install on the current host. The top of the page says **Install to: This
 
 Two tabs: **Installed** and **Plugin market**. Installed shows your plugins and **DSH official** components; some official components need **Get** to install first. Pull down or tap refresh at the top right.
 
+The first time you open the plugin market, **Plugin marketplace risks and disclaimer** comes up: third-party plugins are submitted and maintained by their developers, and being listed or passing automated checks is no official endorsement or guarantee of safety. **I’ve read this. Continue** goes in and is not asked again; **Not now** stays out, and it asks again next time.
+
 ## Install
 
 <!-- nav: commonSettings,hubPlugins,pluginsMarketTitle -->
@@ -23,6 +25,8 @@ Two tabs: **Installed** and **Plugin market**. Installed shows your plugins and 
 If build scripts block the install, **Allow scripts and retry** appears. The scripts run on the target host; review the package list, then tap **Allow and retry**.
 
 Web-only plugins are hidden by default; use the button in the market to show them.
+
+The HarmonyOS local engine installs plugins from the npm registry only; it can’t import local files. When connected to a remote host, the app doesn’t upload plugin packages from your phone. If the host can access the file, you can install it there using DSH tools.
 
 ## Turn on or off, settings, update and uninstall
 
