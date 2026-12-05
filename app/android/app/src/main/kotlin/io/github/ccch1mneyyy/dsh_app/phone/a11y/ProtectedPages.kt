@@ -1,10 +1,60 @@
 package io.github.ccch1mneyyy.dsh_app.phone.a11y
 
+import java.util.Locale
+
 // System pages always handed back to the person: accessibility, device admin, developer options, app
 // install / uninstall, permission pages — so the agent can never grant itself
 // anything. The driver reads these pages but refuses to act on them. Plain Kotlin.
 
 object ProtectedPages {
+    internal const val SYSTEM_UI = "com.android.systemui"
+
+    private const val NOTIFICATION_ROW = "com.android.systemui:id/expandableNotificationRow"
+
+    /** A marker or native package protects only its notification, never the whole shade. */
+    internal fun ownNotificationBounds(windows: List<UiWindow>, ownPackage: String): List<Box> =
+        ownNotificationBounds(windows, ownPackage, null)
+
+    private fun ownNotificationBounds(windows: List<UiWindow>, ownPackage: String, movingList: UiNode?): List<Box> {
+        val bounds = linkedSetOf<Box>()
+        fun visit(node: UiNode, row: Box?, insideList: Boolean) {
+            // Scrolling the platform list moves this whole row without acting on it.
+            if (insideList && node.viewId == NOTIFICATION_ROW) return
+            val currentRow = if (node.viewId == NOTIFICATION_ROW) node.bounds else row
+            if (node.packageName == ownPackage || node.notificationMarker) {
+                bounds += currentRow ?: node.bounds
+            }
+            node.children.forEach { visit(it, currentRow, insideList || node === movingList) }
+        }
+        windows.filter { it.packageName == SYSTEM_UI }.forEach { it.root?.let { root -> visit(root, null, false) } }
+        return bounds.toList()
+    }
+
+    internal fun ownNotificationIn(windows: List<UiWindow>, ownPackage: String, area: Box) =
+        ownNotificationBounds(windows, ownPackage).any { !it.intersect(area).isEmpty }
+
+    /** A verified native scroll can move rows only through their enclosing SystemUI list. */
+    internal fun nativeNotificationListAllowsScroll(windows: List<UiWindow>, ownPackage: String, ref: Int, area: Box): Boolean {
+        fun findList(node: UiNode): UiNode? {
+            if (node.viewId == NOTIFICATION_ROW || node.packageName == ownPackage || node.notificationMarker) return null
+            if (node.ref == ref) return node.takeIf { it.scrollable && it.packageName == SYSTEM_UI }
+            return node.children.firstNotNullOfOrNull(::findList)
+        }
+        val list = windows.asSequence().filter { it.kind == WindowKind.SYSTEM && it.packageName == SYSTEM_UI }
+            .firstNotNullOfOrNull { it.root?.let(::findList) } ?: return false
+        fun containsRow(node: UiNode): Boolean =
+            node.viewId == NOTIFICATION_ROW || node.children.any(::containsRow)
+        if (!list.children.any(::containsRow)) return false
+        return ownNotificationBounds(windows, ownPackage, list).none {
+            !it.intersect(area).isEmpty || !it.intersect(list.bounds).isEmpty
+        }
+    }
+
+    internal fun ownNotificationAt(windows: List<UiWindow>, ownPackage: String, x: Int, y: Int,
+                                   x2: Int = x, y2: Int = y): Boolean =
+        ownNotificationBounds(windows, ownPackage).any { it.intersectsSegment(x, y, x2, y2) }
+
+
     /** Whole packages that only ever show install / permission / security UI. */
     val packages: Set<String> = setOf(
         "com.android.packageinstaller", "com.google.android.packageinstaller", "com.miui.packageinstaller",
@@ -39,6 +89,14 @@ object ProtectedPages {
         if (packageName in packages) return true
         if (packageName !in settingsPackages) return false
         return titles.any { t -> titleWords.any { t.contains(it, ignoreCase = true) } }
+    }
+
+    /** The title list covers English and simplified Chinese. Other Settings locales keep the whole page protected. */
+    internal fun supportsSettingsTitles(locale: Locale?, likelyScript: (Locale) -> String): Boolean {
+        if (locale == null) return false
+        if (locale.language == "en") return true
+        if (locale.language != "zh" || locale.country in listOf("TW", "HK", "MO")) return false
+        return locale.script.ifEmpty { likelyScript(locale) } == "Hans"
     }
 
     /**

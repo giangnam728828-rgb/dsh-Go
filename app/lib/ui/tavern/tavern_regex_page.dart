@@ -12,6 +12,7 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_provider.dart';
 import '../common/brief_notice.dart';
@@ -40,7 +41,8 @@ class TavernRegexPage extends ConsumerWidget {
     final l10n = context.l10n;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final tavern = ref.read(tavernProvider);
-    for (final file in await ref.read(tavernChatPickerProvider)()) {
+    final picked = await pickTavernFiles(context, ref);
+    for (final file in picked) {
       try {
         final result = await tavern.importRegexScripts(tavernTextOf(file.bytes));
         messenger?.showBriefNotice(l10n.tavernRegexImported(result.scripts.length));
@@ -50,7 +52,7 @@ class TavernRegexPage extends ConsumerWidget {
         );
       }
     }
-    ref.invalidate(tavernRegexProvider);
+    if (context.mounted) ref.invalidate(tavernRegexProvider);
   }
 
   Future<void> _export(WidgetRef ref, TavernRegexScript script, String name) async {
@@ -67,6 +69,7 @@ class TavernRegexPage extends ConsumerWidget {
       message: l10n.tavernDeleteChatMessage,
     );
     if (!ok) return;
+    Feel.thud();
     await ref.read(tavernProvider).deleteRegex(script.id);
     ref.invalidate(tavernRegexProvider);
   }

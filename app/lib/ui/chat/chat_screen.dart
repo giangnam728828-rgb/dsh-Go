@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../agents/header_agents.dart' show HeaderBack;
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../notify/chat_alerts.dart' show AlertKind, approvalText, questionText;
@@ -45,12 +46,15 @@ import '../../state/drawer_view_state.dart';
 import '../../state/engine_control.dart';
 import '../../state/engine_settings_state.dart' show engineSettingsProvider;
 import '../../state/features_state.dart' show agentPresetsProvider, jobsProvider, permissionStateProvider;
+import '../../state/fork_prompt_receipt.dart';
 import '../../state/hosts_state.dart' show HostKind, HostRef, activeHostProvider, hostLabel;
 import '../../state/media_generation.dart';
 import '../../state/mention_state.dart';
 import '../../state/models_state.dart';
 import '../../state/new_chat_modes.dart';
+import '../../state/notify_state.dart' show isViewedChat, viewedChatProvider;
 import '../../state/session_search.dart' show folderLabel;
+import '../../state/reply_versions_state.dart';
 import '../../state/safe_mode_state.dart';
 import '../../state/session_modes.dart';
 import '../../state/sessions_state.dart';
@@ -122,24 +126,53 @@ import 'widgets/read_only_bar.dart';
 import 'widgets/phone_skill_banner.dart';
 import 'widgets/unknown_results_banner.dart';
 
-/// A turn this long chimes when it finishes in the conversation on screen.
+/// A turn this long lands with its full beat and chime when it finishes in the conversation on
+/// screen; a shorter one only settles, barely felt (it was watched).
 const _feelDoneAfter = Duration(seconds: 10);
 
-/// How much of the reply has streamed in, -1 when nothing streams.
-int _streamedLength(ChatState s) => switch (s.items.lastOrNull) {
-  AssistantChatItem(streaming: true, :final text) => text.length,
-  _ => -1,
+/// The reply streaming in, null when nothing streams.
+String? _streamingText(ChatState s) => switch (s.items.lastOrNull) {
+  AssistantChatItem(streaming: true, :final text) => text,
+  _ => null,
 };
+
+/// The current turn's tools: how many have started, come back, and failed.
+(int, int, int) _toolBeats(ChatState s) {
+  var started = 0;
+  var done = 0;
+  var failed = 0;
+  for (final item in s.items.reversed) {
+    if (item is UserChatItem) break;
+    if (item is! ToolChatItem) continue;
+    switch (item.status) {
+      // Not yet started, or waiting on the person (the approval's own knock says so).
+      case ToolStatus.streaming || ToolStatus.awaitingApproval:
+        break;
+      case ToolStatus.succeeded:
+        started++;
+        done++;
+      case ToolStatus.failed:
+        started++;
+        failed++;
+      case ToolStatus.running || ToolStatus.denied || ToolStatus.cancelled:
+        started++;
+    }
+  }
+  return (started, done, failed);
+}
 
 /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
 ///
 /// 读 [currentSessionProvider];为 null 时是"新对话"空状态,第一次发送时
 /// 才建会话(create → select → send)。
 class ChatScreen extends ConsumerStatefulWidget {
-  const ChatScreen({super.key, this.onOpenDrawer, this.backdrop = true});
+  const ChatScreen({super.key, this.onOpenDrawer, this.back, this.backdrop = true});
 
   /// Opens the sessions drawer (the shell owns the drawer).
   final VoidCallback? onOpenDrawer;
+
+  /// Opened over another page (伙伴小屋): the header's 「‹」 returns to it.
+  final HeaderBack? back;
 
   /// False when the shell already paints the page backdrop.
   final bool backdrop;
@@ -164,6 +197,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     if (current == _routeCurrent) return;
     _routeCurrent = current;
     if (current) {
+      // A chat opened over this one (伙伴小屋's) may have changed the same draft.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_routeCurrent) return;
+        final stored = ref.read(draftStoreProvider).drafts[_draftKey];
+        if ((stored?.text ?? '') != _input.text || (stored?.attachments.length ?? 0) != _drafts.length) {
+          _showDraft(stored);
+        }
+      });
       _scheduleInteraction();
     } else {
       _endInteraction?.call();
@@ -203,6 +244,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   }
 
   final _input = MentionTextController();
+
+  /// The reply streaming in, as its pieces feel (声音与触感).
+  final _texture = StreamTexture();
 
   /// The composer as plugin controls and ui.json capsules see it.
   late final _nativeHost = _ChatComposerHost(this);
@@ -808,10 +852,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             current.openApproval == null) {
       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
     } else {
-      ok = await chat.send(text, attachments: drafts, mode: mode);
+      ok = await _sendVersionPrompt(chat, sessionId, text, client, attachments: drafts, mode: mode);
       // A generation request, counted on top of its turn.
       if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
     }
+    // The send sound once it has really gone: not for a slash command, an @ pick, or a failed send.
+    if (ok) Feel.cue(Cue.send);
     if (!ok && _sameHost(client)) _giveBack(sessionId, typed, drafts, quote: quote);
   }
 
@@ -850,12 +896,63 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _saveDraft();
   }
 
-  /// 「重新回答」, second half: the fork is open; send the prompt there as
-  /// it was. Not sent: it waits in that conversation's composer.
+  Future<bool> _sendVersionPrompt(
+    ChatController chat,
+    String sessionId,
+    String text,
+    DshClient client, {
+    required List<DraftAttachment> attachments,
+    SendMode mode = SendMode.now,
+  }) async {
+    final host = ref.read(activeHostProvider);
+    final index = ref.read(replyVersionsProvider).value;
+    if (index == null || index.host != host || !index.needsPrompt(sessionId)) {
+      return chat.send(text, attachments: attachments, mode: mode);
+    }
+    final container = ProviderScope.containerOf(context, listen: false);
+    final versions = ref.read(replyVersionsProvider.notifier);
+    String? requestId;
+    final sent = await chat.send(
+      text,
+      attachments: attachments,
+      mode: mode,
+      beforeDeliver: (id) async {
+        requestId = id;
+        return true;
+      },
+    );
+    final dispatched = requestId;
+    if (dispatched != null && (sent || chat.awaitingPromptOutcome(dispatched))) {
+      unawaited(_bindVersionPrompt(container, versions, host, client, sessionId, dispatched));
+    }
+    return sent;
+  }
+
+  Future<void> _bindVersionPrompt(
+    ProviderContainer container,
+    ReplyVersionsController versions,
+    HostRef host,
+    DshClient client,
+    String sessionId,
+    String requestId,
+  ) async {
+    final seq = await waitForForkPrompt(container, sessionId: sessionId, requestId: requestId, client: client);
+    if (seq == null) return;
+    try {
+      if (container.read(activeHostProvider) != host) return;
+    } on StateError {
+      // The scope closed after the receipt arrived.
+      return;
+    }
+    await versions.bindChildPrompt(host, sessionId, seq);
+  }
+
+  /// Send the original prompt in the new version. A failed send keeps its draft.
   Future<void> _resend(String sessionId, String text, List<DraftAttachment> images) async {
     final client = ref.read(activeConnectionProvider).value?.client;
     if (client == null) return;
-    final ok = await ref.read(chatProvider(sessionId).notifier).send(text, attachments: images);
+    final chat = ref.read(chatProvider(sessionId).notifier);
+    final ok = await _sendVersionPrompt(chat, sessionId, text, client, attachments: images);
     if (ok || !_sameHost(client)) return;
     final (:quote, :body) = splitQuote(text);
     _giveBack(sessionId, quote == null ? text : body, images, quote: quote);
@@ -1742,23 +1839,48 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             AlertKind.done => l10n.chatTurnCompleted,
             _ => l10n.chatTurnError,
           };
-          // 声音与触感: a failure always; a finish only after a turn long
-          // enough to have looked away from (a quick reply was watched).
-          if (end != AlertKind.done || (last?.duration ?? Duration.zero) >= _feelDoneAfter) end.feel();
+          // 声音与触感, while this conversation is the page in front (under a sheet the alerts
+          // say it, notify_state.dart): a failure always; a finish in full only after a turn
+          // long enough to have looked away from, else barely; a stop was the person's own, felt
+          // and heard at the stop key (composer.dart).
+          if (ModalRoute.isCurrentOf(context) ?? true) {
+            switch (end) {
+              case AlertKind.done when (last?.duration ?? Duration.zero) < _feelDoneAfter:
+                Feel.moment(Haptic.settle, Cue.settle);
+              case AlertKind.stopped:
+                break;
+              default:
+                end.feel();
+            }
+          }
           ref.read(balanceProvider.notifier).refresh();
         }
       });
-      // Something waits on the person in the conversation on screen.
+      // Something waits on the person in the conversation they are looking at (a call's too):
+      // felt here exactly when the alerts don't deliver it (isViewedChat, notify_state.dart).
+      bool viewed() => isViewedChat(ref.read(viewedChatProvider), host, sessionId);
       ref.listen(chatProvider(sessionId).select((s) => s.openApproval?.eventId), (previous, next) {
-        if (next != null && next != previous) AlertKind.approval.feel();
+        if (next != null && next != previous && viewed()) AlertKind.approval.feel();
       });
       ref.listen(chatProvider(sessionId).select((s) => s.questions.lastOrNull?.eventId), (previous, next) {
-        if (next != null && next != previous) AlertKind.question.feel();
+        if (next != null && next != previous && viewed()) AlertKind.question.feel();
       });
-      // The reply coming in, felt while this page is the one in front.
-      ref.listen(chatProvider(sessionId).select(_streamedLength), (previous, next) {
-        if (previous != null && previous >= 0 && next > previous && (ModalRoute.isCurrentOf(context) ?? true)) {
-          Feel.stream();
+      bool inFront() => ModalRoute.isCurrentOf(context) ?? true;
+      // The reply coming in, felt while this page is the one in front: its words, its paragraphs
+      // and code, its tools starting and coming back.
+      ref.listen(chatProvider(sessionId).select(_streamingText), (previous, next) {
+        if (next == null) return _texture.reset();
+        final beat = _texture.next(next);
+        if (beat != null && inFront()) Feel.stream(beat);
+      });
+      ref.listen(chatProvider(sessionId).select(_toolBeats), (previous, next) {
+        if (previous == null || !ref.read(chatProvider(sessionId)).running || !inFront()) return;
+        if (next.$3 > previous.$3) {
+          Feel.tool(ok: false);
+        } else if (next.$2 > previous.$2) {
+          Feel.tool(ok: true);
+        } else if (next.$1 > previous.$1) {
+          Feel.tool();
         }
       });
     }
@@ -2031,7 +2153,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                         sessionStatus: local ? null : sessionStatus,
                         detail: headerDetails.isEmpty ? null : headerDetails.join(' · '),
                         onOpenDrawer: widget.onOpenDrawer,
-                        onNewChat: sessionId == null || isChild
+                        back: widget.back,
+                        onNewChat: sessionId == null || isChild || widget.back != null
                             ? null
                             : () {
                                 Feel.tick();
@@ -2198,16 +2321,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                   kind: PerchKind.banner,
                                   child: SafeModeBanner(padding: EdgeInsets.only(bottom: 8)),
                                 ),
-                                if (connected && sessionId != null)
-                                  PetPerch(
-                                    kind: PerchKind.banner,
-                                    child: UnknownResultsBanner(
-                                      sessionId: sessionId,
-                                      padding: const EdgeInsets.only(bottom: 8),
-                                    ),
+                                PetPerch(
+                                  kind: PerchKind.banner,
+                                  child: SmoothSize(
+                                    duration: AppMotion.of(context, AppMotion.standard),
+                                    curve: AppMotion.std,
+                                    alignment: Alignment.bottomCenter,
+                                    child: connected && sessionId != null
+                                        ? UnknownResultsBanner(
+                                            sessionId: sessionId,
+                                            padding: const EdgeInsets.only(bottom: 8),
+                                          )
+                                        : const SizedBox(width: double.infinity),
                                   ),
-                                if (sessionId != null && !readOnly)
-                                  PhoneSkillBanner(sessionId: sessionId, padding: const EdgeInsets.only(bottom: 8)),
+                                ),
+                                SmoothSize(
+                                  duration: AppMotion.of(context, AppMotion.standard),
+                                  curve: AppMotion.std,
+                                  alignment: Alignment.bottomCenter,
+                                  child: sessionId != null && !readOnly
+                                      ? PhoneSkillBanner(sessionId: sessionId, padding: const EdgeInsets.only(bottom: 8))
+                                      : const SizedBox(width: double.infinity),
+                                ),
                                 SmoothSize(
                                   duration: AppMotion.of(context, AppMotion.standard),
                                   curve: AppMotion.std,
@@ -2267,16 +2402,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                     ),
                                   ),
                                 if (_preparedPhoneSkill case final prepared?)
-                                  Card(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(12),
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: GlassSurface(
+                                      tier: GlassTier.card,
+                                      borderRadius: AppShape.radiusLg,
+                                      padding: const EdgeInsets.all(14),
                                       child: Column(
                                         crossAxisAlignment: CrossAxisAlignment.stretch,
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          Text(l10n.phoneSkillReplayReview),
-                                          SelectableText(prepared.text),
+                                          Text(
+                                            l10n.phoneSkillReplayReview,
+                                            style: Theme.of(context).textTheme.titleSmall,
+                                          ),
+                                          const SizedBox(height: 6),
+                                          SelectableText(
+                                            prepared.text,
+                                            style: Theme.of(context).textTheme.bodyMedium,
+                                          ),
+                                          const SizedBox(height: 10),
                                           Row(
+                                            mainAxisAlignment: MainAxisAlignment.end,
                                             children: [
                                               TextButton(
                                                 onPressed: _phoneSkillSending
@@ -2284,6 +2431,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                                     : () => setState(_dropPreparedPhoneSkill),
                                                 child: Text(l10n.commonClose),
                                               ),
+                                              const SizedBox(width: 8),
                                               FilledButton(
                                                 onPressed: _phoneSkillSending || readOnly || !connected
                                                     ? null
@@ -2301,6 +2449,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                 else
                                   Composer(
                                     hardwareEnterSends: ref.watch(settingsProvider.select((s) => s.hardwareEnterSends)),
+                                    // The send sound plays from _send, once the message has gone.
+                                    sendSound: false,
                                     controller: _input,
                                     groupId: _composerGroup,
                                     // The page's context: Scaffold drops the keyboard inset below.

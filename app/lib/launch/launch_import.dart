@@ -73,13 +73,16 @@ enum LaunchFileType {
 
 /// What the native side reads off a clip (`dsh/launch_clip` `probe`).
 class ClipProbe {
-  const ClipProbe({required this.duration, required this.width, required this.height});
+  const ClipProbe({required this.duration, required this.width, required this.height, this.audio = false});
 
   final Duration duration;
 
   /// The frame as shown (rotation applied).
   final int width;
   final int height;
+
+  /// It has a sound track.
+  final bool audio;
 }
 
 /// Reads a clip's length and size and saves its first frame as a PNG at `poster`; null when it
@@ -95,6 +98,7 @@ class LaunchImport {
     DateTime Function()? now,
     this.maxBytes = CustomLaunch.maxVideoBytes,
     this.videos = true,
+    this.pictureLimit,
     this.action = 'launch',
   }) : platform = platform ?? MethodNativeFilePlatform(),
        probeClip = probeClip ?? _probeClip,
@@ -115,8 +119,12 @@ class LaunchImport {
   final bool videos;
 
   /// A picture or an animation over this is [LaunchImportProblem.tooLarge]: it is decoded whole.
-  /// Next to clips (the launch screen) that is 8 MB; photos only (the wallpaper), [maxBytes].
-  int get maxPictureBytes => videos ? math.min(CustomLaunch.maxImageBytes, maxBytes) : maxBytes;
+  /// [pictureLimit] when given (the wallpaper's 15 MB next to its clips' 30); else, next to clips
+  /// (the launch screen), 8 MB, and with photos only, [maxBytes].
+  int get maxPictureBytes => math.min(pictureLimit ?? (videos ? CustomLaunch.maxImageBytes : maxBytes), maxBytes);
+
+  /// A picture's own limit, under [maxBytes]; null: the launch screen's rule ([maxPictureBytes]).
+  final int? pictureLimit;
 
   /// Over [maxBytes]: next to clips, [LaunchImportProblem.overLimit] (a picture's own limit is
   /// lower); photos only, the picture is [LaunchImportProblem.tooLarge].
@@ -219,6 +227,8 @@ class LaunchImport {
           edge: look?.edge,
           bytes: total,
           durationMs: probe.duration.inMilliseconds,
+          audio: probe.audio,
+          sound: previous?.sound ?? true,
         );
       } else {
         final look = await _look(kept.path);
@@ -285,6 +295,7 @@ class LaunchImport {
         duration: Duration(milliseconds: ms),
         width: width,
         height: height,
+        audio: raw?['audio'] == true,
       );
     } on PlatformException {
       return null;
@@ -311,11 +322,13 @@ class PictureLook {
 
 /// Decodes [path] (small) to check it reads and to take its edge colour; null if it doesn't.
 Future<PictureLook?> _look(String path) async {
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
   ui.Codec? codec;
   ui.Image? image;
   try {
-    final buffer = await ui.ImmutableBuffer.fromFilePath(path);
-    final descriptor = await ui.ImageDescriptor.encoded(buffer);
+    buffer = await ui.ImmutableBuffer.fromFilePath(path);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
     final width = descriptor.width;
     final height = descriptor.height;
     if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return null;
@@ -334,6 +347,8 @@ Future<PictureLook?> _look(String path) async {
   } finally {
     image?.dispose();
     codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
   }
 }
 

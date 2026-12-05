@@ -1,5 +1,10 @@
 package io.github.ccch1mneyyy.dsh_app.phone
 
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDispatch
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDriverResult
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeFrame
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeWait
+
 /** Only ids actually returned to this task lifetime may be used by its model. No image is retained. */
 class PhoneTaskObservations(private val tasks: PhoneTasks) {
     private data class Seen(val driver: PhoneDriver, val id: String, val owner: PhoneTasks.Owner)
@@ -49,19 +54,71 @@ class PhoneTaskObservations(private val tasks: PhoneTasks) {
             current()
             return try { remember(driver.observe(detail, image, automaticImage)) } finally { syncCurrentScope() }
         }
-        override fun acceptVisualObservation(screenId: String) {
+        override fun runtimeFrame(screenId: String): RuntimeFrame? {
+            current()
+            if (!owns(screenId)) return null
+            // Driver state is read outside Tasks/ledger locks, as with target resolution.
+            val frame = driver.runtimeFrame(screenId)
+            current()
+            return frame?.takeIf { it.snapshot.id == screenId && owns(screenId) }
+        }
+        override fun runtimeBaseline(): RuntimeFrame? {
+            current()
+            if (!taskAllowed()) throw InterruptedException()
+            return try { driver.runtimeBaseline().also { current(); if (!taskAllowed()) throw InterruptedException() } }
+            finally { syncCurrentScope() }
+        }
+        private fun ownedWait(wait: RuntimeWait) = wait.copy(
+            remainingMs = { if (taskAllowed() && !Thread.currentThread().isInterrupted) wait.remainingMs() else 0L },
+            condition = wait.condition?.let { condition -> { frame: RuntimeFrame ->
+                current()
+                if (!taskAllowed()) throw InterruptedException()
+                condition(frame)
+            } },
+            onBeforeDispatch = wait.onBeforeDispatch?.let { accept -> { frame: RuntimeFrame? ->
+                current()
+                if (!taskAllowed()) throw InterruptedException()
+                accept(frame)
+            } },
+            onLocalAction = wait.onLocalAction?.let { detect -> { frame: RuntimeFrame ->
+                current()
+                if (!taskAllowed()) throw InterruptedException()
+                detect(frame).also { current(); if (!taskAllowed()) throw InterruptedException() }
+            } },
+        )
+        override fun <T> withRuntimeWait(wait: RuntimeWait, block: () -> T): RuntimeDriverResult<T> {
+            current()
+            if (!taskAllowed()) throw InterruptedException()
+            return try {
+                driver.withRuntimeWait(ownedWait(wait), block).also { current() }
+            } finally { syncCurrentScope() }
+        }
+        override fun awaitRuntime(wait: RuntimeWait): RuntimeDispatch? {
+            current()
+            if (!taskAllowed()) throw InterruptedException()
+            return try {
+                val result = driver.awaitRuntime(ownedWait(wait))
+                current()
+                result?.frame?.snapshot?.let(::remember)
+                result
+            } finally { syncCurrentScope() }
+        }
+        private fun visualPublication(screenId: String, accept: Boolean) {
             current()
             if (!tasks.runIfCurrent(owner) {
                 synchronized(seen) {
                     val value = seen[driver.screen]
                     if (value != null && value.driver === driver && value.id == screenId &&
                         value.owner.taskId == owner.taskId && value.owner.lifecycle == owner.lifecycle) {
-                        driver.acceptVisualObservation(screenId) // Memory only; Tasks -> ledger -> driver state.
+                        // Memory only; Tasks -> ledger -> driver state.
+                        if (accept) driver.acceptVisualObservation(screenId) else driver.rejectVisualObservation(screenId)
                         tasks.syncVisualScope(owner, driver.screen, driver.visualScope(screenId))
                     }
                 }
             }) throw InterruptedException()
         }
+        override fun acceptVisualObservation(screenId: String) = visualPublication(screenId, true)
+        override fun rejectVisualObservation(screenId: String) = visualPublication(screenId, false)
         private fun syncCurrentScope() {
             tasks.runIfCurrent(owner) {
                 synchronized(seen) {
@@ -81,11 +138,21 @@ class PhoneTaskObservations(private val tasks: PhoneTasks) {
             if (!owns(action.screenId)) return null
             val target = try { driver.coordinateTarget(action) } finally { syncCurrentScope() }
             current()
-            return target?.takeIf { owns(action.screenId) && driver.visualScope(action.screenId) == it.scope }
+            return target?.takeIf { owns(action.screenId) && (it.scope == null || driver.visualScope(action.screenId) == it.scope) }
         }
         override fun target(screenId: String, elementId: Int): TargetInfo? {
             current()
             return try { if (owns(screenId)) driver.target(screenId, elementId) else null } finally { syncCurrentScope() }
+        }
+        override fun resolveTarget(screenId: String, elementId: Int): Either<ActionResult, TargetInfo> {
+            current()
+            return try {
+                if (!owns(screenId)) Either.Left(ActionResult(false, "", staleSnapshot = true))
+                else when (val resolved = driver.resolveTarget(screenId, elementId)) {
+                    is Either.Left -> Either.Left(result(resolved.value))
+                    is Either.Right -> resolved.also { current() }
+                }
+            } finally { syncCurrentScope() }
         }
         override fun prepareFocusInput(screenId: String): Either<String, FocusInput> {
             current()

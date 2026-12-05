@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -37,6 +38,13 @@ import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillProblem
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillRuns
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillService
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneTaskTrace
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillPlanResolver
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhonePlan
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhonePlanResult
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTrace
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTraceGate
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTraceStore
+import io.github.ccch1mneyyy.dsh_app.phone.trace.PhoneTraceSelfCheck
 import io.github.ccch1mneyyy.dsh_app.runtime.RuntimeController
 import io.github.ccch1mneyyy.dsh_app.runtime.DshService
 import io.github.ccch1mneyyy.dsh_app.shortcuts.EntryActivity
@@ -65,6 +73,16 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     @Volatile private var companionRunEpoch = 0L
     private val companionSessions = CompanionEngineSessions()
     private val cleanupIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-cleanup").apply { isDaemon = true } }
+    internal val traceIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace").apply { isDaemon = true } }
+    private val traceStore = PhoneTraceStore(
+        read = { app.getSharedPreferences("phone_trace", Context.MODE_PRIVATE).getString("tasks", null) },
+        commit = { value -> app.getSharedPreferences("phone_trace", Context.MODE_PRIVATE)
+            .edit().putString("tasks", value).commit() },
+    )
+    internal val trace = PhoneTrace(SystemClock::elapsedRealtime, { record -> traceIo.execute { traceStore.append(record) } })
+
+    /** Developer-only read on the plugin IO lane. Failed persistence never changes a phone action. */
+    internal fun traceRecords(): List<Map<String, Any?>> = traceStore.recordsWithCurrent(trace)
 
     private val taskJournal = PhoneTaskJournal(
         read = { app.getSharedPreferences("phone_task_journal", Context.MODE_PRIVATE).getString("records", null) },
@@ -108,11 +126,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             "phone_key_recents" -> R.string.phone_key_recents
             "phone_key_notifications" -> R.string.phone_key_notifications
             "phone_confirm_first_app" -> R.string.phone_confirm_first_app
+            "phone_confirm_plan_apps" -> R.string.phone_confirm_plan_apps
             "phone_confirm_element" -> R.string.phone_confirm_element
             "phone_confirm_tap" -> R.string.phone_confirm_tap
             "phone_confirm_long_tap" -> R.string.phone_confirm_long_tap
             "phone_confirm_type" -> R.string.phone_confirm_type
             "phone_confirm_submit" -> R.string.phone_confirm_submit
+            "phone_confirm_existing_submit" -> R.string.phone_confirm_existing_submit
             "phone_confirm_tap_xy" -> R.string.phone_confirm_tap_xy
             "phone_confirm_background_coordinate" -> R.string.phone_confirm_background_coordinate
             "phone_confirm_visual_main" -> R.string.phone_confirm_visual_main
@@ -161,6 +181,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         id?.let { AppStrings.get(app, it, *args.toTypedArray()) }
     }
 
+    override val installedPackage: String get() = app.packageName
     override fun uiText(): PhoneUiText = localizedUi
 
     val skillTrace = PhoneTaskTrace()
@@ -171,11 +192,39 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         commit = { prefs.edit().putString("skillReplayOutcomesV1", it).commit() },
         process = java.util.UUID.randomUUID().toString().replace("-", ""))
     private val skillRuns = PhoneSkillRuns(skillTrace)
+    override fun skillRepairTarget(owner: PhoneTasks.Owner) = skillRuns.repairTarget(owner)
+    override fun recordPlanRun(owner: PhoneTasks.Owner, plan: PhonePlan, result: PhonePlanResult,
+                               traceStart: Int?, traceEnd: Int?) {
+        skillRuns.recordPlan(owner, plan, result, traceStart, traceEnd)
+    }
+    override fun resolvePlanSkill(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner): Either<String, PhonePlan> =
+        resolvePlanSkillOnWorker(name, params, owner, null)
+
+    override fun resolvePlanSkill(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner,
+                                  onPrepared: (PhonePlan) -> Unit): Either<String, PhonePlan> =
+        resolvePlanSkillOnWorker(name, params, owner, onPrepared)
+
+    private fun resolvePlanSkillOnWorker(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner,
+                                         onPrepared: ((PhonePlan) -> Unit)?): Either<String, PhonePlan> {
+        val runtime = RuntimeController.get(app)
+        val origin = runtime.capturePhoneSkillOrigin()
+            ?: return Either.Left("当前运行时不可用，未开始技能回放。") // l10n:keep agent not-started result
+        val worker = object : PhoneSkillPlanResolver.Worker {
+            override fun prepare(work: (io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillStore) -> Either<String, PhonePlan>) =
+                runtime.phoneSkills(origin, work)
+            override fun complete(work: (Boolean) -> Unit) {
+                runtime.completePhoneSkill(origin, work)
+            }
+        }
+        return PhoneSkillPlanResolver.resolve(name, params, owner, skillRuns, worker,
+            currentApps = system::currentSkillApps, onStateChange = learnedSkills::publishOutcome, onPrepared = onPrepared)
+    }
     private fun learnsSkills() = prefs.getBoolean(K_LEARN_SKILLS, prefs.getBoolean(K_SKILL_PROMPT, true))
     private val learnedSkills = PhoneSkillService(skillRuns, ::learnsSkills, { on ->
         check(prefs.edit().putBoolean(K_LEARN_SKILLS, on).commit()) { "Could not save learning preference." }
     }, { AppStrings.isEnglish(app) }, { app.assets.open(PhoneSkillDrafter.TEMPLATE_ASSET).bufferedReader().use { it.readText() } },
-        ::publishSkillEvent)
+        ::publishSkillEvent, system::currentSkillApps,
+        readRefusal = { pkg -> core.safety.checkRead(pkg, null) })
     private val displaySelection = PhoneDisplaySelection()
     private val legacyObservations = PhoneTaskObservations(tasks)
     val core = PhoneCore(this, tasks, log, skillTrace = skillTrace,
@@ -191,8 +240,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             if (Looper.myLooper() == Looper.getMainLooper()) cleanupIo.execute(action) else action()
         },
         journal = taskJournal,
+        trace = trace,
         backgroundCapacity = { background.parallelism().effectiveLimit },
-        screenRecoveryReady = { isEnabled() && !isLocked() },
+        recoveryReady = { isEnabled() && !isLocked() },
         prepareBackground = { task, owner -> background.prepareForTask(owner) { task.tasks.isCurrent(owner) } },
         startSkillScope = skillRuns::start,
         completeSkillScope = skillRuns::complete,
@@ -203,10 +253,15 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             if (state.stopped) record.activeWorker?.interruptCurrent(record.tasks)
             prompts.stopTask(record.tasks)
         })
+    internal val operatorBridge = PhoneOperatorBridge(SystemClock::elapsedRealtime, trace.processId)
+    private val flutterPrefs = app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
     private val server = McpServer(PhoneToolCatalog.listJson(), { name, args, _ -> sessions.run(sessions.admit(null), name, args) }, SERVER_VERSION,
-        diagnostics = { args, caller -> RuntimeController.get(app).diagnosticsTool.call(args, caller) })
+        diagnostics = { args, caller -> trace.call(null, caller, DiagnosticsTool.NAME, SystemClock.elapsedRealtime()) {
+            RuntimeController.get(app).diagnosticsTool.call(args, caller)
+        } }, unavailableTool = ::unavailableTool)
     private val bridge = PhoneBridge(server, { line -> logger(line) }, { call ->
         if (call.name == DiagnosticsTool.NAME) PhoneCallWork({ call.run() })
+        else if (call.name == PhoneToolCatalog.TASK) operatorBridge.admit(call, sessions)
         else if (call.name == PhoneCore.REPLAY) replayWork(call) else {
         val admission = sessions.admit(call.caller)
         val nativeReplyCommit = PhoneReplyCommit()
@@ -219,6 +274,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         }
     }, { end ->
         try {
+            operatorBridge.endRun(end.sessionId, end.runId)
             val task = sessions.admitEnd(end.sessionId, end.runId, end.completion)
             PhoneBridge.EndWork(end.ack()) {
                 if (task != null) { background.sealTask(task.tasks.snapshot().id); sessions.settleEnd(task) }
@@ -228,13 +284,27 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         }
     }, ::prepareSkillRpc)
 
+    private fun unavailableTool(name: String): ToolOutput? {
+        if (name != PhoneToolCatalog.TASK) return null
+        val selection = try { flutterPrefs.getString(OPERATOR_MODEL_KEY, null) } catch (_: ClassCastException) { null }
+        return if (PhoneToolCatalog.hasOperatorModel(selection)) null else PhoneOperatorBridge.unavailable()
+    }
+
+    // SharedPreferences keeps only a weak reference to its listeners.
+    private val operatorPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == OPERATOR_MODEL_KEY) bridge.toolsChanged()
+    }
+
     /** Private prepared invocation only; status/cancel/duplicates never take a Task admission. */
     private fun replayWork(call: McpServer.Dispatch.Call): PhoneCallWork {
+        val startedAt = SystemClock.elapsedRealtime()
         fun reply(value: Map<String, Any?>) = PhoneCallWork({ call.run { _, _, _ ->
-            // Internal debt recovery is not a grant to query/execute an old source. Even a
-            // rejected/retired invocation can trigger it on the existing call executor.
-            skillReplaySelections.retryAccounting(skillReplayOutcomes)
-            PhoneSkillReplaySelections.output(value)
+            trace.call(null, call.caller, call.name, startedAt) {
+                // Internal debt recovery is not a grant to query/execute an old source. Even a
+                // rejected/retired invocation can trigger it on the existing call executor.
+                skillReplaySelections.retryAccounting(skillReplayOutcomes)
+                PhoneSkillReplaySelections.output(value)
+            }
         } })
         fun rejected() = reply(mapOf("v" to 1, "state" to "rejected", "stepDispatch" to "not_dispatched",
             "completedSteps" to 0, "cancelRequested" to false, "reason" to "没有匹配的本机当前路线准备，未执行。")) // l10n:keep replay result
@@ -248,8 +318,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         if (operation != "start") {
             skillReplaySelections.control(selection, caller, operation == "cancel") ?: return rejected()
             return PhoneCallWork({ call.run { _, _, _ ->
-                skillReplaySelections.retryAccounting(skillReplayOutcomes)
-                PhoneSkillReplaySelections.output(skillReplaySelections.snapshot(selection))
+                trace.call(null, call.caller, call.name, startedAt) {
+                    skillReplaySelections.retryAccounting(skillReplayOutcomes)
+                    PhoneSkillReplaySelections.output(skillReplaySelections.snapshot(selection))
+                }
             } })
         }
         // Native static registration stays empty until 3255 device/compatibility evidence permits it.
@@ -265,16 +337,18 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         }
         return PhoneCallWork(
             invoke = { call.run { _, _, _ ->
-                var normal = false
-                try {
-                    val out = sessions.runReplay(admission, selection, skillReplaySelections, skillReplayOutcomes)
-                    normal = !out.isError
-                } finally {
-                    skillReplaySelections.finish(selection, normal, sessions.deadlineMs(admission))
-                    // Only call executor threads settle IO. The deadline callback below does not.
-                    skillReplaySelections.retryAccounting(skillReplayOutcomes)
+                trace.call(admission.task?.tasks, call.caller, call.name, admission.startedAt) {
+                    var normal = false
+                    try {
+                        val out = sessions.runReplay(admission, selection, skillReplaySelections, skillReplayOutcomes)
+                        normal = !out.isError
+                    } finally {
+                        skillReplaySelections.finish(selection, normal, sessions.deadlineMs(admission))
+                        // Only call executor threads settle IO. The deadline callback below does not.
+                        skillReplaySelections.retryAccounting(skillReplayOutcomes)
+                    }
+                    PhoneSkillReplaySelections.output(skillReplaySelections.snapshot(selection))
                 }
-                PhoneSkillReplaySelections.output(skillReplaySelections.snapshot(selection))
             } },
             remainingMs = { sessions.remainingMs(admission) },
             expiredReply = { call.run { _, _, _ ->
@@ -292,7 +366,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         // Her full-mode session asks the same way. It is the exact engine session id the
         // app registered, read live so forgetting her or leaving this host takes it back.
         fun companion() = bridged || sessionId in companionSessions
-        val gate = prompts.scoped(task, sessionId) { companion() || isEnabled() }
+        val gate = PhoneTraceGate(trace, task, prompts.scoped(task, sessionId) { companion() || isEnabled() })
         val observations = PhoneTaskObservations(task)
         val env = object : PhoneEnv by this@PhoneControl {
             override fun enabled(): Boolean = companion() || isEnabled()
@@ -317,6 +391,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     private fun onSessionTask(task: PhoneTasks, state: PhoneTasks.Snapshot) {
+        trace.state(task, state)
         if (!state.active || state.paused || state.stopped) shell.cancel(state.id)
         preview.refresh()
         prompts.check()
@@ -354,7 +429,30 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         }, prepareReceiver = ::registerScreenOffNow,
         changed = { refreshScreenOff(); emitStatus() })
 
+    private val traceCheckPrefs = app.getSharedPreferences("phone_trace_self_check", Context.MODE_PRIVATE)
+    private val traceCheckStore = PhoneTraceStore(
+        read = { traceCheckPrefs.getString("tasks", null) },
+        commit = { traceCheckPrefs.edit().putString("tasks", it).commit() },
+    )
+    private val traceCheckIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace-check").apply { isDaemon = true } }
+    internal val traceSelfCheck = PhoneTraceSelfCheck(sessions, core.worker, SystemClock::elapsedRealtime,
+        execute = { traceCheckIo.execute(it) },
+        persist = { record, written -> traceIo.execute { written(traceCheckStore.append(record)) } },
+        // A new reader forces parsing the serialized value; writer cache cannot prove readback.
+        readSaved = { PhoneTraceStore({ traceCheckPrefs.getString("tasks", null) }, { false }).all() },
+        changed = ::refreshScreenOff)
+
+    internal fun startTraceSelfCheck(client: Any, live: () -> Boolean): Map<String, Any?> {
+        val driver = PhoneRegistry.mainDriver ?: return PhoneTraceSelfCheck.refused("unavailable")
+        if (isLocked() || !registerScreenOffNow()) return PhoneTraceSelfCheck.refused("unavailable")
+        return traceSelfCheck.start(client, live, driver) { PhoneRegistry.mainDriver === driver && !isLocked() }
+            .also { refreshScreenOff() }
+    }
+
+    internal fun stopSelfChecks(client: Any? = null) { selfCheck.stop(client); traceSelfCheck.stop(client) }
+
     init {
+        flutterPrefs.registerOnSharedPreferenceChangeListener(operatorPreferenceListener)
         PhoneRegistry.notificationGate = notificationGate
         PhoneRegistry.promptGate = prompts
         PhoneRegistry.controlListener = this
@@ -436,7 +534,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             LOCAL_OCR_POLICY_FIELD to MlKitLocalOcr.get(app).enabled)
     }
 
-    private fun label(pkg: String): String? = try {
+    internal fun label(pkg: String): String? = try {
         app.packageManager.getApplicationLabel(app.packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: Exception) {
         null
@@ -464,8 +562,11 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         return try {
             PhoneGuest.writeFiles(rootfs, app.assets.open("phone/skills.mjs").bufferedReader().use { it.readText() })
             tasks.clearStop()
-            val ep = bridge.start(withTcp = prefs.getBoolean(K_TCP_FALLBACK, false))
-            PhoneGuest.writeConfig(rootfs, ep)
+            val withTcp = prefs.getBoolean(K_TCP_FALLBACK, false)
+            synchronized(bridge) {
+                val ep = bridge.start(withTcp = withTcp)
+                PhoneGuest.writeConfig(rootfs, ep)
+            }
             refreshScreenOff()
             emitStatus()
             true
@@ -493,20 +594,24 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      */
     fun onEngineReady() {
         // Grace period: the client's first connection normally lands before the login line anyway.
-        ticker.schedule({ checkReached() }, 5, TimeUnit.SECONDS)
+        val token = bridge.endpoint?.token ?: return
+        ticker.schedule({ checkReached(token) }, 5, TimeUnit.SECONDS)
     }
 
-    private fun checkReached() {
-        if (!bridge.listening || bridge.authenticatedConnections > 0) return
-        val ep = bridge.endpoint ?: return
-        if (ep.tcpPort != null) {
-            logger("[dsh-app] phone control: DSH did not connect to the phone bridge (unix socket nor loopback)")
-            return
-        }
-        logger("[dsh-app] phone control: DSH did not reach the unix socket; adding the loopback fallback")
+    private fun checkReached(token: String) {
         try {
-            val next = bridge.addTcp() ?: return
-            rootfs?.let { PhoneGuest.writeConfig(it, next) }
+            synchronized(bridge) {
+                if (!bridge.listening || bridge.authenticatedConnections > 0) return
+                val ep = bridge.endpoint ?: return
+                if (ep.token != token) return
+                if (ep.tcpPort != null) {
+                    logger("[dsh-app] phone control: DSH did not connect to the phone bridge (unix socket nor loopback)")
+                    return
+                }
+                logger("[dsh-app] phone control: DSH did not reach the unix socket; adding the loopback fallback")
+                val next = bridge.addTcp() ?: return
+                rootfs?.let { PhoneGuest.writeConfig(it, next) }
+            }
             prefs.edit().putBoolean(K_TCP_FALLBACK, true).apply()
         } catch (e: Exception) {
             logger("[dsh-app] phone control: loopback fallback failed: ${e.message}")
@@ -534,14 +639,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         synchronized(companionRunLock) { companionRunEpoch++ }
         shell.cancelAll()
         skillReplaySelections.retire()
-        selfCheck.stop()
+        stopSelfChecks()
         background.sealTask()
-        if (stopTransport) bridge.stop()
+        if (stopTransport) synchronized(bridge) {
+            bridge.stop()
+            rootfs?.let { PhoneGuest.clearConfig(it) }
+        }
+        operatorBridge.retire()
         sessions.retire()
         displaySelection.clear()
         PhoneRegistry.overlayGate?.clearStatus { /* Stale displayed status only. */ }
         core.worker.retire()
-        if (stopTransport) rootfs?.let { PhoneGuest.clearConfig(it) }
         refreshScreenOff()
     }
 
@@ -562,8 +670,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                                     onStepReady: (String, () -> Unit) -> Unit): PhoneCallWork {
         val admission = synchronized(companionRunLock) {
             if (companionRunEpoch != expectedEpoch) return PhoneCallWork({
-                McpServer.result(caller.callId, McpServer.toolResult(ToolOutput(
-                    "手机操控已重新启动，原授权已结束；请重新发起。", isError = true))) // l10n:keep agent error
+                McpServer.result(caller.callId, McpServer.toolResult(trace.call(null, caller, name, SystemClock.elapsedRealtime()) {
+                    ToolOutput("手机操控已重新启动，原授权已结束；请重新发起。", isError = true) // l10n:keep agent error
+                }))
             })
             companionAdmission.set(true)
             try { sessions.admit(caller) } finally { companionAdmission.remove() }
@@ -696,6 +805,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     private fun onTask(s: PhoneTasks.Snapshot) {
+        trace.state(tasks, s)
         if (!s.active || s.paused || s.stopped) shell.cancel(s.id)
         preview.refresh() // Clear local pixels before endTask can enter blocking release IPC.
         prompts.check()
@@ -754,7 +864,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     private fun refreshScreenOff() {
         if (Looper.myLooper() != main.looper) { main.post { refreshScreenOff() }; return }
         // Her runs stop with the screen too, switch or not.
-        if ((bridge.listening && (isEnabled() || !companionSessions.isEmpty())) || selfCheck.needsReceiver) registerScreenOffNow()
+        if ((bridge.listening && (isEnabled() || !companionSessions.isEmpty())) || selfCheck.needsReceiver || traceSelfCheck.needsReceiver) registerScreenOffNow()
         else {
             screenReceiver?.let { runCatching { app.unregisterReceiver(it) } }
             screenReceiver = null
@@ -767,7 +877,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != Intent.ACTION_SCREEN_OFF) return
-                selfCheck.stop()
+                stopSelfChecks()
                 preview.refresh()
                 background.requestInterrupt {
                     sessions.stopAll("熄屏", PhoneTasks.StopSource.SCREEN_OFF) // l10n:keep agent stop reason
@@ -869,10 +979,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         // path (Runtime -> Bridge.stop), so capture the runtime only on the connection worker.
         val epoch = skillRuns.epoch()
         return {
+            val op = call.params["op"]
             val value = try {
                 val runtime = RuntimeController.get(app)
                 val origin = runtime.capturePhoneSkillOrigin()
-                val op = call.params["op"]
                 if (origin == null || skillRuns.epoch() != epoch || !runtime.phoneSkillOriginCurrent(origin) ||
                     !isEnabled() && op != "catalog" && op != "get") throw PhoneSkillProblem("unavailable", "Phone control is unavailable.")
                 val drained = if (call.params["op"] == "finish") {
@@ -890,7 +1000,11 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                     val result = learnedSkills.engine(call.params, it, epoch, drained)
                     if (op == "catalog") result + ("control" to isEnabled()) else result
                 }.get()
-            } catch (e: Exception) { skillError(e) }
+            } catch (e: Exception) {
+                val error = skillError(e)
+                if (op == "finish" || op == "offer") error + ("draftSkipped" to
+                    if (skillRuns.epoch() != epoch) "epoch" else "error:${error["error"]}") else error
+            }
             McpServer.result(call.id, value)
         }
     }
@@ -1073,7 +1187,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     override fun shownControls(): TaskControls? =
         displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
 
-    override fun onStopAllRequested(reason: String, source: PhoneTasks.StopSource) { shell.cancelAll(); selfCheck.stop(); sessions.stopAll(reason, source) }
+    override fun onStopAllRequested(reason: String, source: PhoneTasks.StopSource) {
+        stopSelfChecks()
+        sessions.stopAll(reason, source)
+    }
 
     override fun onAccessibilityChanged(connected: Boolean) = emitStatus()
 
@@ -1089,7 +1206,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         return km.isKeyguardLocked || !power.isInteractive
     }
 
-    override fun gate(): UserGate = prompts
+    private val tracedGate by lazy { PhoneTraceGate(trace, tasks, prompts) }
+    override fun gate(): UserGate = tracedGate
 
     /**
      * The background driver is registered per task: bring it up on first use (worker thread; may
@@ -1163,6 +1281,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     companion object {
+        private const val OPERATOR_MODEL_KEY = "flutter.phone_operator_model"
         const val SERVER_VERSION = "1"
         private const val PREFS = "dsh_phone"
         private const val K_ENABLED = "enabled"
