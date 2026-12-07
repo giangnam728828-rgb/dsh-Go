@@ -1821,6 +1821,7 @@
     // Her voice from a speech API: how loud it is every frameMs, from now.
     loudness: ({ levels, frameMs }) => {
       const valid = Array.isArray(levels) && levels.length && levels.every(Number.isFinite);
+      if (valid) life.speech = 0; // The new clip replaces the previous line's estimated rhythm.
       life.voice = valid ? { levels: levels.map((v) => clamp(v, 0, 1)), frameMs: Math.max(10, frameMs || 40), start: performance.now() } : null;
       touched();
     },
@@ -1862,6 +1863,13 @@
     prop: ({ name }) => showProp(name),
     covered: ({ on }) => {
       covered = on === true;
+    },
+    backdrop: ({ mode }) => {
+      if (mode === 'custom') {
+        document.documentElement.dataset.backdrop = 'custom';
+      } else {
+        delete document.documentElement.dataset.backdrop;
+      }
     },
     // Where her log leaves room for her: 'room' (all of it), 'top' (`share` of
     // the screen from the top) or 'portrait' (a window at `cx`, `cy`, radius `r`,

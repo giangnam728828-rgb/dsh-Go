@@ -8,7 +8,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 
 import 'custom_launch.dart';
-import 'launch_motion.dart';
 import 'launch_video.dart';
 
 /// One custom launch picture, ready to show: its first frame is decoded.
@@ -23,8 +22,8 @@ abstract class LaunchMedia extends ChangeNotifier {
   /// come to rest.
   void play({VoidCallback? onDone});
 
-  /// A still's "round": as long as the default motion, so a cold start shows it as long.
-  static const stillRound = LaunchMotion.total;
+  /// A still's "round": long enough to be seen, short enough not to be waited on.
+  static const stillRound = Duration(milliseconds: 1800);
 
   /// Opens [custom] for a screen of [screen] physical pixels; null when it can't be read
   /// (missing, damaged, not what it says it is).
@@ -91,6 +90,7 @@ class _FramesMedia extends LaunchMedia {
 
   final ui.Codec _codec;
   ui.FrameInfo _frame;
+  Future<ui.FrameInfo>? _prefetch;
   int _index = 0;
   Timer? _timer;
   bool _playing = false;
@@ -141,7 +141,10 @@ class _FramesMedia extends LaunchMedia {
       return;
     }
     final next = _codec.getNextFrame()..ignore();
+    _prefetch = next;
     _timer = Timer(hold, () async {
+      // Once the hold ends, this callback owns the result even if disposal comes during the await.
+      _prefetch = null;
       try {
         final frame = await next;
         if (_disposed) {
@@ -156,7 +159,7 @@ class _FramesMedia extends LaunchMedia {
         _schedule(onDone);
       } catch (_) {
         // A broken later frame: stay on the last good one.
-        onDone?.call();
+        if (!_disposed) onDone?.call();
       }
     });
   }
@@ -165,6 +168,9 @@ class _FramesMedia extends LaunchMedia {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    // A cancelled hold will never receive its prefetched frame.
+    unawaited(_prefetch?.then<void>((frame) => frame.image.dispose(), onError: (Object _) {}));
+    _prefetch = null;
     _frame.image.dispose();
     _codec.dispose();
     super.dispose();

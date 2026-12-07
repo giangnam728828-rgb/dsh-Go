@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:dsh_app/tavern/tavern_jump.dart';
 import 'package:dsh_app/tavern/tavern_preview.dart';
 import 'package:dsh_app/tavern/tavern_provider.dart';
 import 'package:dsh_app/ui/tavern/tavern_chat_page.dart';
@@ -11,6 +14,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../support/test_fonts.dart';
+
+class _DelayedSelection extends PreviewTavern {
+  final selected = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> selectSibling(String chatId, String nodeId, [int? index]) async {
+    selected.complete();
+    await release.future;
+    await super.selectSibling(chatId, nodeId, index);
+  }
+}
 
 Future<(PreviewTavern, String)> _chat(WidgetTester tester) async {
   final tavern = PreviewTavern(tick: Duration.zero);
@@ -61,10 +76,29 @@ void main() {
     expect(tavernSearchSnippet('「进来吧。」', '林晚'), ('「进来吧。」', '', ''));
   });
 
+  test('a body hit keeps its highlight when repeated spaces are shown on one line', () {
+    expect(tavernSearchSnippet('演出甲  乙落幕', '甲  乙'), ('演出', '甲 乙', '落幕'));
+    expect(tavernSearchSnippet('  演出\n甲  乙\t落幕  ', '甲  乙'), ('演出 ', '甲 乙', ' 落幕'));
+  });
+
+  test('only the literal occurrence is highlighted across lines', () {
+    expect(tavernSearchSnippet('A城\nB区在左侧；应去A城 B区右侧', 'A城 B区'), ('A城 B区在左侧；应去', 'A城 B区', '右侧'));
+  });
+
+  test('a speaker-only hit does not highlight a Unicode case variant in the body', () {
+    expect(tavernSearchSnippet('MÖWE从窗边飞过。', 'möwe'), ('MÖWE从窗边飞过。', '', ''));
+    expect(tavernSearchSnippet('MÖWE从窗边飞过。', 'mÖwe'), ('', 'MÖWE', '从窗边飞过。'));
+  });
+
+  test('cutting the lead-in keeps a whole emoji at the boundary', () {
+    final tail = '雨' * 19;
+    expect(tavernSearchSnippet('前文🌊$tail🌟到了', '🌟'), ('…🌊$tail', '🌟', '到了'));
+  });
+
   testWidgets('a word finds every message with it, newest first, and says how many', (tester) async {
     final (tavern, chat) = await _chat(tester);
     await _pump(tester, tavern, TavernSearchPage(chatId: chat));
-    expect(find.textContaining('所有分支'), findsOneWidget);
+    expect(find.textContaining('全部分支'), findsOneWidget);
 
     await _type(tester, '地下室');
     expect(find.text('找到 3 条，新的在前'), findsOneWidget);
@@ -80,7 +114,7 @@ void main() {
     await _type(tester, '码头');
     expect(find.text('没有找到「码头」'), findsOneWidget);
     await _type(tester, '');
-    expect(find.textContaining('所有分支'), findsOneWidget);
+    expect(find.textContaining('全部分支'), findsOneWidget);
   });
 
   testWidgets('a hit opens whole, and copies', (tester) async {
@@ -101,6 +135,66 @@ void main() {
     expect(copied, ['地下室在哪？']);
     expect(find.text('已复制'), findsOneWidget);
   });
+
+  testWidgets('a hit opens the same message after a preceding alternative is removed', (tester) async {
+    final tavern = PreviewTavern(tick: Duration.zero);
+    final chat = (await tester.runAsync(() => tavern.createChat('sample-innkeeper')))!;
+    final root = (await tavern.path(chat)).last.nodeId;
+    final previous = await tavern.sendOnly(chat, 'older alternative');
+    await tavern.selectNode(chat, root);
+    final target = await tavern.sendOnly(chat, 'search target');
+    await tavern.selectNode(chat, root);
+    await tavern.sendOnly(chat, 'later alternative');
+
+    const home = SizedBox(key: ValueKey('search-home'));
+    await _pump(tester, tavern, home);
+    unawaited(Navigator.of(tester.element(find.byWidget(home))).push(TavernSearchPage.route(chat)));
+    await tester.pumpAndSettle();
+    await _type(tester, 'search target');
+    await tester.tap(find.byKey(ValueKey('tavern-chat-search-hit-${target.nodeId}')));
+    await tester.pumpAndSettle();
+    await tavern.deleteMessage(chat, previous.nodeId);
+    await tester.tap(find.byKey(const ValueKey('tavern-chat-search-go')));
+    await tester.pumpAndSettle();
+    expect((await tavern.path(chat)).last.nodeId, target.nodeId);
+  });
+
+  for (final action in ['back', 'cover', 'stay']) {
+    testWidgets('a delayed search jump respects navigation: $action', (tester) async {
+      final tavern = _DelayedSelection();
+      final chat = await tavern.createChat('sample-innkeeper');
+      final hit = await tavern.sendOnly(chat, 'search target');
+      const home = SizedBox(key: ValueKey('lobby'));
+      await _pump(tester, tavern, home);
+      final context = tester.element(find.byWidget(home));
+      final navigator = Navigator.of(context);
+      final container = ProviderScope.containerOf(context, listen: false);
+      final chatRoute = MaterialPageRoute<void>(builder: (_) => const Scaffold());
+      final searchRoute = TavernSearchPage.route(chat);
+      unawaited(navigator.push(chatRoute));
+      unawaited(navigator.push(searchRoute));
+      await tester.pumpAndSettle();
+      await _type(tester, 'search target');
+      await tester.tap(find.byKey(ValueKey('tavern-chat-search-hit-${hit.nodeId}')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('tavern-chat-search-go')));
+      await tester.pumpAndSettle();
+      expect(tavern.selected.isCompleted, isTrue);
+      expect(searchRoute.isCurrent, isTrue);
+
+      var visible = chatRoute;
+      if (action == 'back') navigator.pop();
+      if (action == 'cover') {
+        visible = MaterialPageRoute<void>(builder: (_) => const Scaffold());
+        unawaited(navigator.push(visible));
+      }
+      await tester.pumpAndSettle();
+      tavern.release.complete();
+      await tester.pumpAndSettle();
+      expect((visible.isCurrent, container.read(tavernJumpProvider(chat))),
+          (true, action == 'stay' ? hit.nodeId : null));
+    });
+  }
 
   testWidgets('舞台 › 本局 opens the search', (tester) async {
     final (tavern, chat) = await _chat(tester);

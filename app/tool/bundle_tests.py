@@ -40,6 +40,7 @@ IMPORT = re.compile(r'''^\s*(?:import|export|part)\s+['"]([^'"]+)['"]''', re.M)
 OWN_BINDING = re.compile(r'\b(?:Automated|Live|Integration)TestWidgetsFlutterBinding\b|\b[A-Z]\w*Binding\(\)')
 # Files that never touch the widget binding are bundled apart from those that do.
 WIDGET = re.compile(r'\b(?:testWidgets|TestWidgetsFlutterBinding|WidgetTester)\b')
+PLAIN_TEST = re.compile(r'\btest\(')
 PLAIN_MAIN = re.compile(r'^void main\(\) \{', re.M)
 MEMBER = re.compile(r"^  bundled\w*\('([^']+)'", re.M)
 
@@ -75,28 +76,38 @@ def own_config(path):
 
 def work(path):
     """How long the file takes, near enough to spread files evenly: on CI the time
-    follows the number of widget tests (about 0.4 s each), and goldens count double."""
-    # The companion page takes about 400 s on CI, far more than its count of tests says.
-    if path.as_posix() == 'test/companion/companion_page_test.dart':
+    follows widget tests, plain test() cases (some suites run hundreds of cases via
+    test() without testWidgets()), and goldens count double."""
+    # Outlier suites that CI runs in their own --total-shards jobs instead of general shards.
+    if path.as_posix() in (
+        'test/companion/companion_page_test.dart',
+        'test/companion/companion_agent_visit_test.dart',
+    ):
         return 1000
-    return 1 + text(path).count('testWidgets(') + 2 * text(path).count('matchesGoldenFile')
+    body = text(path)
+    return (
+        1
+        + body.count('testWidgets(')
+        + len(PLAIN_TEST.findall(body))
+        + 2 * body.count('matchesGoldenFile')
+    )
 
 
-def plan():
+def plan(without=()):
     listed = set()
     for line in text(SOLO_LIST).splitlines():
         line = line.split('#')[0].strip()
         if line:
             listed.add(line)
     solo, groups = [], {}
-    for path in sorted(p for p in TEST.rglob('*_test.dart') if OUT not in p.parents):
+    for path in sorted(p for p in TEST.rglob('*_test.dart') if OUT not in p.parents and p.as_posix() not in without):
         if path.as_posix() in listed or own_config(path) or not PLAIN_MAIN.search(text(path)) or mentions(path, OWN_BINDING):
             solo.append(path)
             continue
         kind = 'widget' if mentions(path, WIDGET) else 'plain'
         area = path.parts[1] if len(path.parts) > 2 else 'root'
         groups.setdefault((area, kind), []).append(path)
-    missing = listed - {path.as_posix() for path in solo}
+    missing = listed - {path.as_posix() for path in solo} - set(without)
     if missing:
         sys.exit(f'{SOLO_LIST} lists files that are not there: {" ".join(sorted(missing))}')
     bundles = []
@@ -121,8 +132,8 @@ def render(kind, members):
     return '\n'.join(lines)
 
 
-def shard(index, total):
-    solo, bundles = plan()
+def shard(index, total, without=()):
+    solo, bundles = plan(without)
     # Every target also costs a compile and a process, about as much as eight widget tests.
     units = [(8 + sum(map(work, members)), path, kind, members) for path, kind, members in bundles]
     units += [(8 + work(path), path, None, None) for path in solo]
@@ -199,11 +210,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--shard', default='0/1', metavar='INDEX/TOTAL')
     parser.add_argument('--failed', metavar='REPORT')
+    # CI runs these in parts of their own (flutter test --total-shards), not in a shard.
+    parser.add_argument('--without', action='append', default=[], metavar='TEST_FILE')
     args = parser.parse_args()
     if args.failed:
         failed(args.failed)
     else:
-        shard(*(int(part) for part in args.shard.split('/')))
+        shard(*(int(part) for part in args.shard.split('/')), without=args.without)
 
 
 if __name__ == '__main__':

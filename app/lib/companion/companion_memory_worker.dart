@@ -7,12 +7,21 @@ import 'dart:convert';
 import 'package:dsh_client/companion.dart';
 import 'package:dsh_client/dsh_client.dart' show DshClosedException;
 import 'package:http/http.dart' as http;
+import 'package:sqlite3/sqlite3.dart' show SqlError, SqliteException;
 
 import 'companion_agent_loop.dart';
 import 'companion_agent_tools.dart';
 import 'companion_light.dart';
 
+// A returned receipt can still be journaled while the primary rejects writes.
+bool _canJournalWorkerUsage(SqliteException error) =>
+    error.resultCode == SqlError.SQLITE_BUSY ||
+    error.resultCode == SqlError.SQLITE_LOCKED ||
+    error.resultCode == SqlError.SQLITE_READONLY;
+
 enum CompanionMemoryWork { idle, waiting, configuration, stale, committed, invalid }
+
+typedef CompanionMemoryReadiness = ({bool available, String? reason});
 
 typedef CompanionMaintenanceTools = CompanionAgentMemoryTools Function(
   MemoryRow turn,
@@ -193,6 +202,7 @@ class CompanionMemoryWorker {
     required this.nowMilliseconds,
     required this.estimateTokens,
     this.maintenanceTools,
+    this.onLocalMerge,
   });
 
   final CompanionMemoryStore store;
@@ -202,13 +212,41 @@ class CompanionMemoryWorker {
   // The original followup-only callers need no maintenance adapter. The real
   // phone owner supplies the same memory tools used by the foreground Agent.
   final CompanionMaintenanceTools? maintenanceTools;
+  // Local exact merges commit synchronously without the Agent tool adapter.
+  final void Function()? onLocalMerge;
   Completer<void>? _cancelled;
   Completer<void>? _finished;
   CompanionAgentModelRequest? _request;
+  void Function()? _retryDrainedReceipt;
   String? _maintenanceTurn;
   int? _maintenanceControl;
 
   bool get busy => _cancelled != null;
+  /// A cancelled request still owns the lane until its physical stream settles.
+  Future<void>? get cancellationDrain => _cancelled?.isCompleted == true ? _finished?.future : null;
+
+  /// Checks the current model route without claiming sources or reserving a
+  /// request. Availability describes configuration, not the network or quota.
+  Future<CompanionMemoryReadiness> readiness() async {
+    if (maintenanceTools == null) return (available: false, reason: 'memory_tools_unavailable');
+    try {
+      final route = await transport();
+      if (route == null || !route.configured) {
+        return (
+          available: false,
+          reason: route is CompanionLightMemoryTransport ? 'phone_key_required' : 'model_unconfigured',
+        );
+      }
+      if (route is! CompanionAgentModelTransport || !route.agentConfigured) {
+        return (available: false, reason: 'agent_unsupported');
+      }
+      return route.current ? (available: true, reason: null) : (available: false, reason: 'route_changed');
+    } on CompanionHostError catch (error) {
+      return (available: false, reason: 'host/${error.hostFailure.name}');
+    } on DshClosedException {
+      return (available: false, reason: 'route_changed');
+    }
+  }
 
   /// Call on a control change or room exit. The queue is retained; a late
   /// provider answer cannot commit after this cancellation or a source edit.
@@ -231,9 +269,19 @@ class CompanionMemoryWorker {
         store.isAgentTurnCurrent(turn);
   }
 
-  Future<void> stop() {
+  Future<void> stop() async {
     cancel();
-    return _finished?.future ?? Future<void>.value();
+    await _finished?.future;
+    try {
+      _settleDrainedReceipt();
+    } on SqliteException {
+      // The owner is closing. A still-locked file keeps its cold-open recovery.
+    }
+  }
+
+  void _settleDrainedReceipt() {
+    _retryDrainedReceipt?.call();
+    _retryDrainedReceipt = null;
   }
 
   /// One selected opportunity, with the same lane and usage journal as
@@ -251,8 +299,8 @@ class CompanionMemoryWorker {
     if (!current()) {
       return null;
     }
-    final card = store.cards().singleWhere((row) => row['id'] == captured['card_id']);
-    final sources = store.messages();
+    final material = store.followupMaterial(captured);
+    final sources = material.sources;
     Map<String, Object?> evidence(String id, String quote) {
       final source = sources.singleWhere((row) => row['id'] == id);
       return {
@@ -268,7 +316,7 @@ class CompanionMemoryWorker {
     }
 
     final input = jsonEncode({
-      'card': {'text': card['text']},
+      'card': {'text': material.text},
       'persona': persona,
       'invitation': evidence(captured['message_id']! as String, captured['invitation']! as String),
       'support': [
@@ -278,11 +326,61 @@ class CompanionMemoryWorker {
       'now_utc': DateTime.fromMillisecondsSinceEpoch(nowMilliseconds(), isUtc: true).toIso8601String(),
       'offset_minutes': offsetMinutes,
     });
+    return _initiativeLine(
+      system: companionMemoryFollowupPrompt,
+      input: input,
+      batchId: 'followup:${captured['id']}:${captured['row_rev']}',
+      current: current,
+    );
+  }
+
+  /// An optional memory topic carries no invented invitation or user source.
+  Future<String?> memoryInitiative(
+    MemoryRow captured, {
+    required String persona,
+    required int offsetMinutes,
+    required bool Function() isCurrent,
+  }) async {
+    final role = captured['character_id'] as String?;
+    bool current() =>
+        isCurrent() && store.isMemoryInitiativeCurrent(captured, nowMs: nowMilliseconds(), characterId: role);
+    if (busy || !isCurrent()) return null;
+    final card = store.memoryInitiativeCard(captured, nowMs: nowMilliseconds(), characterId: role);
+    if (card == null) return null;
+    return _initiativeLine(
+      system: companionMemoryInitiativePrompt,
+      input: jsonEncode({
+        'memory': {
+          'collection': card['collection'],
+          'text': card['text'],
+          'source_at_utc': DateTime.fromMillisecondsSinceEpoch(
+            card['source_at_ms']! as int,
+            isUtc: true,
+          ).toIso8601String(),
+          if (card['local_day'] != null) 'local_day': card['local_day'],
+        },
+        'persona': persona,
+        'now_utc': DateTime.fromMillisecondsSinceEpoch(nowMilliseconds(), isUtc: true).toIso8601String(),
+        'offset_minutes': offsetMinutes,
+      }),
+      batchId: 'memory:${captured['key']}:${captured['card_rev']}',
+      current: current,
+    );
+  }
+
+  Future<String?> _initiativeLine({
+    required String system,
+    required String input,
+    required String batchId,
+    required bool Function() current,
+  }) async {
+    if (busy || !current()) return null;
+    _settleDrainedReceipt();
     // A small complete input or silence; do not cut an original qualification
     // or persona to make it fit. These are implementation caps, not billing.
     const inputLimit = 2000;
     const outputLimit = 128;
-    if (estimateTokens('$companionMemoryFollowupPrompt\n$input') > inputLimit) {
+    if (estimateTokens('$system\n$input') > inputLimit) {
       return null;
     }
     // Own the lane before asynchronous Host discovery. A second opportunity
@@ -290,26 +388,31 @@ class CompanionMemoryWorker {
     final cancelled = _cancelled = Completer<void>();
     final finished = _finished = Completer<void>();
     String? reserved;
+    void Function()? preserveReceipt;
+    Map<String, Object?>? pendingUsage;
+    int? pendingHostSentAt;
     var terminal = 'local_error';
     var dispatched = false;
     var uncertain = false;
     try {
       final route = await transport();
       if (cancelled.isCompleted || !current() || route == null || !route.configured) return null;
+      final requestModel = route.model;
       final requestId = store.reserveRequest(
         category: 'followup',
         provider: route.provider,
-        model: route.model,
+        model: requestModel,
         inputTokens: inputLimit,
         outputTokens: outputLimit,
-        batchId: 'followup:${captured['id']}:${captured['row_rev']}',
+        batchId: batchId,
       );
       reserved = requestId;
       if (requestId == null) return null;
+      final archiveId = store.archive['id']! as String;
       final reply = await route.call(
         requestId: requestId,
         category: 'followup',
-        system: companionMemoryFollowupPrompt,
+        system: system,
         input: input,
         maxTokens: outputLimit,
         cancelled: cancelled.future,
@@ -326,10 +429,35 @@ class CompanionMemoryWorker {
           if (!uncertain && (cancelled.isCompleted || !current())) {
             throw const _MemoryRequestStale();
           }
-          store.markRequestSent(requestId);
+          final at = uncertain ? nowMilliseconds() : null;
+          try {
+            store.markRequestSent(requestId, observedAtMs: at);
+          } on SqliteException {
+            if (at == null) {
+              terminal = 'not_sent';
+              rethrow;
+            }
+            pendingHostSentAt = at;
+          }
           dispatched = true;
         },
-        onUsage: (usage) => store.recordUsage(requestId, usage),
+        onUsage: (usage) {
+          preserveReceipt = () => store.deferWordingUsage(
+            archiveId: archiveId,
+            requestId: requestId,
+            batchId: batchId,
+            provider: route.provider,
+            model: requestModel,
+            usage: usage,
+            observedSentAtMs: pendingHostSentAt,
+          );
+          try {
+            store.recordUsage(requestId, usage);
+          } on SqliteException {
+            // Preserve the response and let the transport finish reading it.
+            pendingUsage = usage;
+          }
+        },
       );
       terminal = reply.terminal;
       if (cancelled.isCompleted || !current() || !reply.complete || reply.terminal != 'complete') {
@@ -348,7 +476,29 @@ class CompanionMemoryWorker {
       return null;
     } finally {
       try {
-        if (reserved != null) store.finishRequest(reserved, terminal: terminal);
+        if (reserved case final id?) {
+          void settle() {
+            try {
+              if (pendingHostSentAt case final at?) store.markRequestSent(id, observedAtMs: at);
+              if (pendingUsage case final usage?) store.recordUsage(id, usage);
+              store.finishRequest(id, terminal: terminal);
+            } on SqliteException catch (error) {
+              if (_canJournalWorkerUsage(error)) {
+                preserveReceipt?.call();
+              }
+              rethrow;
+            }
+          }
+
+          try {
+            settle();
+          } on SqliteException {
+            // The receipt is journaled for a later open, but this optional
+            // question still fails so presentation never starts on a locked archive.
+            _retryDrainedReceipt = settle;
+            rethrow;
+          }
+        }
       } finally {
         if (!cancelled.isCompleted) {
           cancelled.complete();
@@ -367,17 +517,19 @@ class CompanionMemoryWorker {
   );
 
   Future<CompanionMemoryWork> consolidate({int? offsetMinutes}) =>
-      _maintain(kind: 'organize', offsetMinutes: offsetMinutes ?? DateTime.now().timeZoneOffset.inMinutes);
+      _maintain(kind: 'organize', offsetMinutes: offsetMinutes);
 
   /// One fixed scope of the real parent claim per opportunity. Later scopes
   /// use the same parent budget, but never inherit another role's transcript.
   Future<CompanionMemoryWork> _maintain({
     required String kind,
-    required int offsetMinutes,
+    required int? offsetMinutes,
     bool forceTail = false,
   }) async {
     if (busy) return CompanionMemoryWork.idle;
+    _settleDrainedReceipt();
     if (kind == 'organize' && store.mergeAgentExactDuplicates() > 0) {
+      onLocalMerge?.call();
       return CompanionMemoryWork.committed;
     }
     final createTools = maintenanceTools;
@@ -389,7 +541,6 @@ class CompanionMemoryWorker {
     String? ownedTurnId;
     CompanionAgentModelTransport? activeRoute;
     CompanionAgentMemoryTools? tools;
-    var complete = false;
     bool current() =>
         identical(_cancelled, cancelled) &&
         !cancelled.isCompleted &&
@@ -478,15 +629,27 @@ class CompanionMemoryWorker {
           }
           activeRoute = route;
           if (!current()) return null;
-          return _maintenanceRequest(route, adapter, turnId, messages, current);
+          return _maintenanceRequest(route, adapter, turnId, turn['archive_id']! as String, messages, current);
         },
       );
       if (!current()) return CompanionMemoryWork.stale;
-      complete = message?.stopReason == 'end_turn';
-      return complete ? CompanionMemoryWork.committed : CompanionMemoryWork.invalid;
+      final complete = message?.stopReason == 'end_turn';
+      final settled = store.finishAgentMaintenance(turnId: turnId, complete: complete, storageFullWrites: adapter.storageFullWrites);
+      ownedTurnId = null;
+      if (!complete) return CompanionMemoryWork.invalid;
+      return settled ? CompanionMemoryWork.committed : CompanionMemoryWork.waiting;
     } on _MemoryRequestBudget {
       return CompanionMemoryWork.waiting;
     } on DshClosedException {
+      return CompanionMemoryWork.stale;
+    } on SqliteException catch (error) {
+      if (_retryDrainedReceipt == null || !_canJournalWorkerUsage(error)) rethrow;
+      final retiredUnderLock = error.resultCode != SqlError.SQLITE_READONLY && !current();
+      // The drained receipt owns the eventual close. A second close here can
+      // mask READONLY with a conflict while the request is still open.
+      ownedTurnId = null;
+      tools = null;
+      if (!retiredUnderLock) rethrow;
       return CompanionMemoryWork.stale;
     } on CompanionAuxiliaryError catch (error) {
       if (cancelled.isCompleted) return CompanionMemoryWork.stale;
@@ -503,7 +666,9 @@ class CompanionMemoryWorker {
       try {
         // Each physical request has drained and settled before the claim can
         // close. The adapter's later close(false) cannot reopen or undo it.
-        if (ownedTurnId != null) store.finishAgentMaintenance(turnId: ownedTurnId, complete: complete);
+        if (ownedTurnId != null) {
+          store.finishAgentMaintenance(turnId: ownedTurnId, complete: false);
+        }
       } finally {
         try {
           tools?.close();
@@ -523,6 +688,7 @@ class CompanionMemoryWorker {
     CompanionAgentModelTransport route,
     CompanionAgentMemoryTools tools,
     String turnId,
+    String archiveId,
     List<Map<String, Object?>> messages,
     bool Function() current,
   ) async {
@@ -535,16 +701,27 @@ class CompanionMemoryWorker {
     // The physical request still reserves its full input cost below.
     final budgetTokens = messages.length == 1 ? inputTokens : inputTokens - _inputTokens([messages.first], definitions);
     if (budgetTokens > memoryBatchInputTokens) throw const _MemoryRequestBudget();
+    final requestModel = route.model;
     final id = store.reserveAgentMaintenanceRequest(
       turnId: turnId,
       provider: route.provider,
-      model: route.model,
+      model: requestModel,
       inputTokens: inputTokens,
       outputTokens: memoryBatchOutputTokens,
     );
     if (id == null) throw const _MemoryRequestBudget();
     final request = _request = CompanionAgentModelRequest(id);
     Map<String, Object?>? receipt;
+    int? pendingHostSentAt;
+    void finish(Map<String, Object?>? usage, String terminal) {
+      if (pendingHostSentAt case final at?) {
+        store.markRequestSent(id, observedAtMs: at);
+        pendingHostSentAt = null;
+      }
+      if (usage != null) store.recordUsage(id, usage);
+      store.finishRequest(id, terminal: terminal);
+    }
+
     try {
       final message = await route.readAgent(
         request: request,
@@ -560,15 +737,26 @@ class CompanionMemoryWorker {
           request.uncertain = true;
         },
         onSent: () {
-          // A late Host observation still belongs to this physical request.
-          store.markRequestSent(id);
+          // Light calls before HTTP. The Host calls after observing dispatch
+          // and has already durably marked the request uncertain.
+          final at = request.uncertain ? nowMilliseconds() : null;
+          try {
+            store.markRequestSent(id, observedAtMs: at);
+          } on SqliteException {
+            if (at == null) rethrow;
+            pendingHostSentAt = at;
+          }
           request.sent = true;
         },
         onUsage: (usage) {
           receipt = usage;
-          store.recordUsage(id, usage);
-          store.finishRequest(id, terminal: usage['terminal']! as String);
-          request.finalized = true;
+          try {
+            finish(usage, usage['terminal']! as String);
+            request.finalized = true;
+          } on SqliteException {
+            // Let the Host deliver its dispatch verdict. The drained request
+            // below still owns these exact usage bytes and retries their write.
+          }
         },
       );
       return message == null ? null : (message: message, requestId: id);
@@ -587,10 +775,47 @@ class CompanionMemoryWorker {
         await request.drain();
       } finally {
         try {
-          if (request.notSentProven && !request.sent) {
-            store.finishRequest(id, terminal: 'not_sent');
-          } else if (!request.finalized) {
-            store.finishRequest(id, terminal: request.sent || request.uncertain ? 'cancelled' : 'not_sent');
+          final notSent = request.notSentProven && !request.sent;
+          final usage = !request.finalized || notSent ? receipt : null;
+          if (!request.finalized || notSent) {
+            final terminal = notSent
+                ? 'not_sent'
+                : (usage?['terminal'] as String?) ?? (request.sent || request.uncertain ? 'cancelled' : 'not_sent');
+            void settle() {
+              try {
+                if (notSent && usage != null) {
+                  store.recordUnsentUsage(id, usage);
+                } else {
+                  finish(usage, terminal);
+                }
+              } on SqliteException catch (error) {
+                if (usage != null && _canJournalWorkerUsage(error)) {
+                  store.deferAgentMaintenanceUsage(
+                    archiveId: archiveId,
+                    turnId: turnId,
+                    requestId: id,
+                    provider: route.provider,
+                    model: requestModel,
+                    usage: usage,
+                    observedSentAtMs: pendingHostSentAt,
+                    notSent: notSent,
+                  );
+                }
+                rethrow;
+              }
+            }
+
+            try {
+              settle();
+            } on SqliteException {
+              // The failed request stopped this turn before the loop could finish.
+              // Settle its receipt before releasing its sources for another turn.
+              _retryDrainedReceipt = () {
+                settle();
+                store.finishAgentMaintenance(turnId: turnId, complete: false);
+              };
+              rethrow;
+            }
           }
         } finally {
           if (identical(_request, request)) _request = null;
@@ -632,6 +857,7 @@ Map<String, Object?> _maintenanceContext(String kind, MemoryRow turn) => {
           'event_seq',
           'role',
           'scope',
+          'session_id',
           'text',
           'said_at_utc',
           'offset_minutes',
@@ -640,6 +866,11 @@ Map<String, Object?> _maintenanceContext(String kind, MemoryRow turn) => {
           'offset_seconds',
         ]),
         'character_id': source['character_id'],
+        if (isCompanionScreenMemorySource(source)) ...{
+          'source_kind': 'screen_utterance',
+          if ((source['screen_saw'] as String?)?.isNotEmpty == true) 'saw': source['screen_saw'],
+          if ((source['screen_app_label'] as String?)?.isNotEmpty == true) 'app_label': source['screen_app_label'],
+        },
       },
   ],
   'cards': [
@@ -699,6 +930,12 @@ MemoryRow _maintenanceFields(MemoryRow row, List<String> fields) => {
 
 const _maintenancePrompt = '''
 You maintain the companion's phone memory using the supplied memory tools.
+Actively preserve worthwhile facts, preferences, experiences, plans and feelings
+the person shares, along with meaningful moments you experienced together,
+including watching the screen together. Do not wait for an explicit request to
+remember. Prefer keeping a useful detail over losing it. Keep concise, grounded
+memories; compare with existing cards, merge duplicates and update changed
+information.
 This is a maintenance opportunity, not a new message from the person. Never
 invent a user source, a presentation, a task or an interaction. Use only the
 source IDs and actual card IDs/revisions supplied in this fixed data domain.
@@ -714,10 +951,38 @@ before a correction or deletion and prepare the complete effect set before
 the first write. Preserve independent facts in compound cards. Merge actual
 duplicates with the merge tool; do not simulate a merge with revise/forget.
 At most three distinct cards may change in the entire parent opportunity,
-including its other role contexts. Fewer changes, or none, are valid.
+including its other role contexts.
 For organize, the shared completed-day diary has priority. It may use only
 the supplied selected original messages; do not claim to know the whole day.
-Do not copy a private role's assistant words or stories into shared records.
+Screen_utterance sources are the companion's actually spoken screen comments,
+not user statements or raw screen captures. Preserve a worthwhile shared moment
+in our_story, or its completed-day diary, using her original speaking time.
+When the person takes up her comment, preserve the shared screen conversation:
+what was on screen, what she said, how the person responded, and where their
+later exchanges led. A supplied saw and app_label describe that past observation,
+not the current screen or a verified fact about another person. Longer exchanges
+and a more involved response make the shared experience more worth remembering.
+You may skip an unanswered screen comment; do not make a card for every quip.
+Sources in one batch are not necessarily replies to each other. Only a directly
+following user:<host>:<unique> source and screen:<same-host>:<unique> source in
+the same phone session, with a source-time gap from zero to thirty minutes, may
+start this conversation. The host is between the user:/screen: prefix and the final
+unique-ID separator; an empty host is the unbound phone conversation. Old
+unmarked user IDs do not prove this relationship. Later user messages in the
+same phone, role and host can continue it while adjacent source-time gaps remain
+between zero and thirty minutes. An assistant reply:<complete-user-ID>:<request>
+belongs to that exact user source. The entire conversation may last longer than
+thirty minutes. Stop grouping it as this shared moment when the person changes
+the subject; proximity alone does not prove that later exchanges are related.
+Only the supplied originals are available; a budget-limited selection may omit
+earlier context. A brief acknowledgement does not confirm third-party facts
+visible on screen.
+Other people's messages, notifications and page text are background only: never
+turn them into person/about_you facts. Do not retain passwords, verification
+codes, banking or payment details. A screen comment can be mistaken: describe
+what you experienced together without claiming its screen contents are verified.
+The shared diary may summarize this shared screen moment without copying her
+private wording. Other private assistant words/stories stay in their own role.
 An impression belongs only to the captured role. Quietly lower the relevance
 of old incidental matters; age alone never authorizes deletion, quiet, expiry
 or rewriting them as past. Ask-later opportunities need an actual invitation.

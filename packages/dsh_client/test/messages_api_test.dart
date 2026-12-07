@@ -263,6 +263,21 @@ void main() {
       expect(carrier.endpoints, ['session/fork', 'session/projections']);
     });
 
+    test('in-chat versions keep the current title even when the prefix lacks it', () async {
+      childProjections();
+      final outcome = await client.forkAt('src', 2, sourceTitle: '我改过的标题', bumpTitle: false);
+      expect(outcome.title, '我改过的标题');
+      expect(carrier.endpoints, ['session/fork', 'session/projections', 'session/rename']);
+      expect(carrier.calls.last.$2, {'sessionId': 'child', 'title': '我改过的标题'});
+    });
+
+    test('in-chat versions do not rename an already matching title', () async {
+      childProjections(title: 'T');
+      final outcome = await client.forkAt('src', 13, sourceTitle: 'T', bumpTitle: false);
+      expect(outcome.title, 'T');
+      expect(carrier.endpoints, ['session/fork', 'session/projections']);
+    });
+
     test('clean-up failures are reported, not thrown', () async {
       childProjections(title: 'T', queued: ['q1', 'gone']);
       carrier.handlers['session/updateQueue'] = (request) => RpcError(
@@ -442,8 +457,24 @@ void _liveGroup() {
       final opening = forkPointBeforePrompt(events, first.seq)!;
       final blank = await client.forkAt(source, opening, sourceTitle: 'ignored');
       expect(blank.title, isNull, reason: 'no inherited title: automatic titling stays on');
-      final row = (await client.listSessions()).firstWhere((s) => s.sessionId == blank.sessionId);
-      expect(row.parentSessionId, source);
+      final blankEvents = (await snapshot(blank.sessionId)).events;
+      expect(
+        [for (final e in blankEvents.where((e) => e.seq <= opening)) [e.seq, e.time, e.type, e.data]],
+        [for (final e in events.where((e) => e.seq <= opening)) [e.seq, e.time, e.type, e.data]],
+      );
+      final endSeed = blankEvents.singleWhere((e) => e.type == 'session/end-seed');
+      expect(endSeed.seq, opening + 1);
+      expect(endSeed.data['inherited'], isTrue);
+      expect(blankEvents.whereType<UserMessageEvent>(), isEmpty);
+
+      final listed = await client.listSessions();
+      final populated = listed.firstWhere((s) => s.sessionId == outcome.sessionId);
+      expect(populated.blank, isFalse);
+      expect(populated.isSubagent, isFalse);
+      expect(populated.parentSessionId, isNull);
+      final row = listed.firstWhere((s) => s.sessionId == blank.sessionId);
+      expect(row.isSubagent, isFalse);
+      expect(row.parentSessionId, isNull, reason: 'an ordinary fork inherits events without a subagent parent');
       expect(row.blank, isTrue);
     });
 

@@ -179,6 +179,9 @@ extension CompanionTaskStore on CompanionMemoryStore {
         throw _taskInvalid;
       }
       final at = _checkedNow();
+      if (reminder.waitReason == 'date_missing' && previous['epoch_ms'] != null) {
+        throw const DshRemoteException('task.reminder_date_missing', 'Choose a calendar date before changing this reminder');
+      }
       _insertReminderRevision(
         taskId,
         expectedTaskRev + 1,
@@ -290,6 +293,22 @@ extension CompanionTaskStore on CompanionMemoryStore {
       [?sourceSessionId, limit],
     );
     return [for (final row in rows) Map<String, Object?>.from(row)];
+  }
+
+  /// Search all current reminders, including alarms already registered on the
+  /// phone; newer unrelated tasks must not hide an older future reminder.
+  int? nextReminderAt(int nowMs) {
+    final rows = _db.select(
+      '''
+      SELECT MIN(r.epoch_ms) AS next_at
+      FROM companion_tasks t JOIN companion_task_revisions r
+        ON r.task_id=t.task_id AND r.task_rev=t.current_rev
+      WHERE t.kind='phone.reminder' AND r.epoch_ms>? AND r.cancel_requested=0
+        AND r.state IN ('queued','waiting','done')
+    ''',
+      [nowMs],
+    );
+    return rows.single['next_at'] as int?;
   }
 
   /// Two matching current reminders are enough to establish ambiguity.

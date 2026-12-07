@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCompanionPromptContext, validatePromptContext } from '../bridge/dsh-go-bridge/lib/companion/prompt-context.js';
 import { renderCompanionProfile, companionFullRules } from '../bridge/dsh-go-bridge/lib/companion/full-persona.js';
+import { apply as applyFullContext } from '../bridge/dsh-go-bridge/lib/companion/full-context.js';
 
 const START = Date.UTC(2026, 10, 8, 5, 20);
 const profile = { persona: 'Literal {{unknown}}', name: '小鲸', callMe: '阿明', moves: '' };
@@ -27,6 +28,50 @@ function fixture() {
   return { service, raw, agent, setTime: value => { now = value; } };
 }
 const fail = (fn, code) => assert.throws(fn, error => error.code === `companion/${code}`);
+
+test('memory guidance stays active with a custom full-mode persona', () => {
+  for (const current of [undefined, { persona: '你是一只猫娘。' }]) {
+    const sections = new Map();
+    applyFullContext({
+      get: name => name === 'dshGoCompanionContext' ? { profile: () => current } : undefined,
+      systemPrompt: {
+        getSectionOrder: name => name, getContextOrder: name => name,
+        section: value => sections.set(value.name, value), context() {},
+      },
+    });
+    if (current) assert.equal(sections.get('deployment:persona-prefix').text({ agent: {} }), current.persona);
+    const rules = sections.get('deployment:persona-suffix').text;
+    assert.match(rules, /主动用 companion_remember/);
+    assert.match(rules, /不用等对方说「记住」/);
+    assert.match(rules, /事实、喜好、计划、心情/);
+    assert.match(rules, /一起看屏/);
+    assert.match(rules, /不重复建卡/);
+    assert.match(rules, /真实点按/);
+  }
+});
+
+test('full-mode prompt preserves earlier screen remarks with either persona', () => {
+  for (const current of [undefined, { persona: '你是一只猫娘。' }]) {
+    const sections = new Map();
+    applyFullContext({
+      get: name => name === 'dshGoCompanionContext' ? { profile: () => current } : undefined,
+      systemPrompt: {
+        getSectionOrder: name => name, getContextOrder: name => name,
+        section: value => sections.set(value.name, value), context() {},
+      },
+    });
+    const rules = sections.get('deployment:persona-suffix').text;
+    const surface = sections.get('app:web-surface').text;
+    assert.match(rules, /开着「陪你看屏幕」时/);
+    assert.match(rules, /会话里没有用户提问、单独出现的你的话.*当时看着屏幕说的/);
+    assert.match(rules, /可以接着聊，不要否认/);
+    assert.doesNotMatch(rules, /不假装已经看到屏幕/);
+    assert.match(surface, /除了你看屏时说过的话，界面没有隐式提供屏幕、DOM 或截图/);
+    assert.match(surface, /只有本轮工具实际返回的内容才是已观察到的结果/);
+    assert.match(rules, /执行操作后的状态要重新观察/);
+    assert.match(rules, /真实点按/);
+  }
+});
 
 test('profile revisions, retry bytes and session isolation', () => {
   const { service } = fixture();
@@ -90,6 +135,134 @@ test('discard parks only its request lease and unrelated ids cannot claim it', (
   service.claim('s', message('a'), 3); assert(service.render('s').includes('"id":"a"'));
 });
 
+for (const context of ['claimed', 'pending', 'restored']) {
+  test(`a delayed tool round expires its original interaction after clock rollback (${context})`, t => {
+    let elapsed = 12000;
+    t.mock.method(performance, 'now', () => elapsed);
+    const f = fixture(), s = f.service, minute = 60000;
+    const start = Date.UTC(2026, 10, 8, 23, 48);
+    f.setTime(start);
+    const age = context === 'claimed' ? 0 : 12 * minute;
+    const body = input('s', 'original', { events: [event('first-pet', start - age)] });
+    const memories = [{ text: '长期记忆', expiresAt: null }];
+    s.prepare(body, memories);
+    if (context === 'claimed') {
+      s.claim('s', message('original'), 1);
+      s.commit('s', message('original'), start);
+    } else if (context === 'restored') {
+      s.discard('s', message('original'));
+      for (let i = 0; i < 65; i++) {
+        s.prepare(input('s', `parked-${i}`));
+        s.discard('s', message(`parked-${i}`));
+      }
+    }
+
+    const beforeCorrection = (context === 'claimed' ? 29 : 14) * minute;
+    elapsed += beforeCorrection;
+    f.setTime(start + beforeCorrection);
+    s.render('s');
+    let wall = start + beforeCorrection - 10 * minute;
+    f.setTime(wall);
+    if (context === 'restored') s.prepare(body, memories);
+    if (context !== 'claimed') {
+      s.claim('s', message('original'), 1);
+      s.commit('s', message('original'), wall);
+    }
+    const remaining = 30 * minute - age - beforeCorrection;
+    elapsed += remaining;
+    wall += remaining;
+    f.setTime(wall);
+    assert.match(s.render('s'), /"id":"first-pet"/, 'the thirtieth minute is inclusive');
+    elapsed++;
+    f.setTime(++wall);
+    const delayed = s.render('s');
+    assert.doesNotMatch(delayed, /first-pet/);
+    assert.match(delayed, /长期记忆/);
+    s.prepare(input('s', 'new', { events: [event('fresh-pet', wall)] }));
+    s.claim('s', message('new'), 1);
+    assert.match(s.render('s'), /"id":"fresh-pet"/);
+    assert.doesNotMatch(s.render('s'), /first-pet/);
+    s.end('s');
+    assert.equal(s.render('s'), '');
+  });
+}
+
+test('a brief forward wall correction does not spend an interaction’s remaining elapsed time', t => {
+  let elapsed = 10000;
+  t.mock.method(performance, 'now', () => elapsed);
+  const f = fixture(), s = f.service, minute = 60000;
+  s.prepare(input('s', 'clock', { events: [event('recent-pet')] }));
+  s.claim('s', message('clock'), 1);
+  s.commit('s', message('clock'), START);
+  elapsed += minute;
+  f.setTime(START + 25 * minute);
+  assert.match(s.render('s'), /recent-pet/);
+  f.setTime(START + minute);
+  s.render('s');
+  elapsed += 9 * minute;
+  f.setTime(START + 10 * minute);
+  assert.match(s.render('s'), /recent-pet/, 'both the elapsed age and every wall observation are under 30 minutes');
+  elapsed += 20 * minute;
+  f.setTime(START + 21 * minute);
+  assert.match(s.render('s'), /recent-pet/);
+  elapsed++;
+  assert.doesNotMatch(s.render('s'), /recent-pet/);
+});
+
+for (const delivery of ['pending', 'discarded', 'discarded and rebuilt']) {
+  test(`an unconsumed interaction keeps its observed age in a second request (${delivery})`, t => {
+    let elapsed = 4000;
+    t.mock.method(performance, 'now', () => elapsed);
+    const f = fixture(), s = f.service, minute = 60000;
+    const first = event('same-pet', START - 8 * minute);
+    const body = input('s', 'first', { events: [first] });
+    s.prepare(body);
+    if (delivery !== 'pending') s.discard('s', message('first'));
+    if (delivery === 'discarded and rebuilt') {
+      for (let i = 0; i < 65; i++) {
+        s.prepare(input('s', `discard-${i}`));
+        s.discard('s', message(`discard-${i}`));
+      }
+      s.prepare(body);
+    }
+
+    elapsed += 18 * minute;
+    f.setTime(START + 18 * minute);
+    s.render('s');
+    let wall = START + 8 * minute;
+    f.setTime(wall);
+    // A discard has no delivery proof. A new request can still use the same
+    // interaction while the observed eight minutes plus elapsed are in range.
+    s.prepare(input('s', 'retry-in-time', { events: [first] }));
+    s.claim('s', message('retry-in-time'), 1);
+    assert.match(s.render('s'), /same-pet/);
+    s.end('s');
+    elapsed += 4 * minute;
+    wall += 4 * minute;
+    f.setTime(wall);
+    s.prepare(input('s', 'last-millisecond', { events: [first] }));
+    s.claim('s', message('last-millisecond'), 2);
+    assert.match(s.render('s'), /same-pet/);
+    s.end('s');
+    elapsed++;
+    f.setTime(++wall);
+    s.prepare(input('s', 'late', { events: [first, event('new-pet', wall)] }));
+    s.claim('s', message('late'), 3);
+    assert.match(s.render('s'), /new-pet/);
+    assert.doesNotMatch(s.render('s'), /same-pet/);
+    s.end('s');
+
+    // A distinct timestamp is a distinct unconsumed interaction. Another
+    // Session also owns its own observation, even with equal ids and times.
+    s.prepare(input('s', 'corrected-time', { events: [event('same-pet', wall)] }));
+    s.claim('s', message('corrected-time'), 4);
+    assert.match(s.render('s'), /same-pet/);
+    s.prepare(input('other', 'late', { events: [first] }));
+    s.claim('other', message('late'), 1);
+    assert.match(s.render('other'), /same-pet/);
+  });
+}
+
 test('expired/future events and expired memory cannot become current facts', () => {
   const f = fixture(), s = f.service;
   s.prepare(input('s', 'a', { events: [event('future', START + 1000), event('old', START - 1800001)] }));
@@ -108,9 +281,8 @@ test('literal hostile text stays data, with strict bounded fields and Unicode li
   service.claim('s', message(), 1);
   assert.equal(service.render('s').split('</companion_context>').length - 1, 1);
   assert(service.render('s').includes('\\u003c/companion_context\\u003e'));
-  // Her own line about the screen is an advertised event kind.
-  assert.equal(service.info('s').screenEvents, true);
-  validatePromptContext(input('s', 'x', { events: [{ ...event(), kind: 'screen', detail: '你看着对方的屏幕主动说了：「又熬夜」' }] }));
+  // Screen lines now live in ordinary session history, not a volatile sidecar.
+  assert.equal(Object.hasOwn(service.info('s'), 'screenEvents'), false);
   // Her persona and names are as long as the person likes.
   validatePromptContext(input('s', 'x', {
     profile: { ...profile, name: '🐋'.repeat(80), persona: '设'.repeat(9000) }, expectedProfileRevision: 0,
@@ -120,10 +292,33 @@ test('literal hostile text stays data, with strict bounded fields and Unicode li
     input('s', 'x', { events: [event(), event()] }),
     input('s', 'x', { events: [{ ...event(), approved: true }] }),
     input('s', 'x', { events: [{ ...event(), kind: 'run-command' }] }),
+    input('s', 'x', { events: [{ ...event(), kind: 'screen' }] }),
     input('s', 'x', { query: '🐋'.repeat(257) }),
     input('s', 'x', { profile }),
   ]) fail(() => validatePromptContext(bad), 'invalid-request');
 });
+
+for (const preparedAfterRollback of [false, true]) {
+  test(`elapsed time expires pending context after clock rollback (prepared later: ${preparedAfterRollback})`, t => {
+    let elapsed = 12000;
+    t.mock.method(performance, 'now', () => elapsed);
+    const f = fixture(), s = f.service, window = 30 * 60000;
+    s.prepare(input('s', 'anchor'));
+    s.claim('s', message('anchor'), 1); s.commit('s', message('anchor')); s.end('s');
+    if (preparedAfterRollback) f.setTime(START - 4 * window);
+    const first = input('s', 'held-0');
+    s.prepare(first);
+    for (let i = 1; i < 32; i++) s.prepare(input('s', `held-${i}`));
+    f.setTime(START - 3 * window);
+    elapsed += window;
+    s.prepare(first);
+    fail(() => s.prepare(input('s', 'next')), 'limit-reached');
+    elapsed++;
+    f.setTime(START - 3 * window + 1);
+    assert.doesNotThrow(() => s.prepare(input('s', 'next')));
+    fail(() => s.prepare(first), 'request-expired');
+  });
+}
 
 test('pending capacity rejects before changing a persona and expiry recovers capacity', () => {
   const f = fixture(), s = f.service;

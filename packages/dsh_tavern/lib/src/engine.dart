@@ -2076,18 +2076,27 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     return _presetOperation(() {
       final original = _requirePreset(presetId);
       final raw = original.raw;
-      for (final id in captured) {
-        _knownPrompt(raw, id);
+      // The execution view includes inherited ST prompts even if the raw document omits them.
+      if (captured.isNotEmpty) {
+        final prompts = ChatPreset(raw).executionSettings['prompts']! as List<Object?>;
+        final known = {for (final prompt in prompts.whereType<Map<String, Object?>>()) prompt['identifier']};
+        for (final id in captured) {
+          if (!known.contains(id)) throw ArgumentError.value(id, 'identifier', 'Unknown prompt');
+        }
       }
       final group = _editableOrder(raw);
-      final old = group['order'] is List<Object?> ? group['order']! as List<Object?> : const <Object?>[];
+      final byId = <String, Map<String, Object?>>{};
+      if (group['order'] case final List<Object?> old when captured.isNotEmpty) {
+        for (final entry in old.whereType<Map<String, Object?>>()) {
+          if (entry['identifier'] case final String id) byId.putIfAbsent(id, () => entry);
+        }
+      }
       group['order'] = [
         for (final id in captured)
-          {
-            ...?old.whereType<Map<String, Object?>>().where((entry) => entry['identifier'] == id).firstOrNull,
-            'identifier': id,
-            if (!old.whereType<Map<String, Object?>>().any((entry) => entry['identifier'] == id)) 'enabled': true,
-          },
+          if (byId[id] case final previous?)
+            {...previous, 'identifier': id}
+          else
+            {'identifier': id, 'enabled': true},
       ];
       return _savePresetEdit(original, raw);
     });
@@ -2536,6 +2545,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
               text: result.text,
               warnings: result.warnings,
               replacements: result.replacements,
+              depthLimits: result.depthLimits,
               superseded: result.superseded || !current(),
             ),
           );
@@ -2711,6 +2721,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
             ),
         ],
         replacements: rendered.replacements,
+        depthLimits: rendered.depthLimits,
         superseded: rendered.cancelled || resourceConflict || !current(),
       );
     } finally {
@@ -3616,15 +3627,19 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   }
 
   @override
-  Future<void> selectSibling(String chatId, String nodeId, int index) => _operation(() async {
+  Future<void> selectSibling(String chatId, String nodeId, [int? index]) => _operation(() async {
     String? previous;
     late String selected;
+    late int swipeId;
     await _withMutation(chatId, () {
       _store.transaction(() {
-        final parent = _store.node(chatId, nodeId).message.parentId;
+        final target = _store.node(chatId, nodeId).message;
+        final parent = target.parentId;
+        swipeId = index ?? target.siblingIndex;
         previous = parent == null ? _store.chat(chatId).selectedRootId : _store.node(chatId, parent).selectedChildId;
-        _store.selectSibling(chatId, nodeId, index);
-        selected = _store.children(chatId, parent)[index].message.nodeId;
+        final sibling = _store.selectSiblingForEvent(chatId, nodeId, swipeId);
+        // A swipe may restore a deeper leaf. Validate the selected sibling itself.
+        selected = index == null ? nodeId : _store.node(chatId, sibling).message.nodeId;
         _restoreVariables(chatId);
       });
       _liveVariables.remove(chatId);
@@ -3637,7 +3652,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
         {
           'oldRef': previous == null ? null : {'chatId': chatId, 'nodeId': previous},
           'newRef': {'chatId': chatId, 'nodeId': selected},
-          'swipeId': index,
+          'swipeId': swipeId,
         },
       ],
     );
@@ -3699,8 +3714,9 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       if (record == null && group == null) throw const TavernImportError('角色不存在。');
       final groupNames = group == null ? null : await _groups.captureNames(group);
       final data = record?.card.data ?? <String, Object?>{'name': target.message.speaker};
-      final current = _historyTo(chatId, chat.currentLeafId).any((node) => node.message.nodeId == nodeId);
-      var terminal = current ? _store.node(chatId, chat.currentLeafId!) : target;
+      final selectedHistory = _historyTo(chatId, chat.currentLeafId);
+      final current = selectedHistory.any((node) => node.message.nodeId == nodeId);
+      var terminal = current ? selectedHistory.last : target;
       while (!current && terminal.selectedChildId != null) {
         terminal = _store.node(chatId, terminal.selectedChildId!);
       }
@@ -3727,7 +3743,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
         settings,
         local,
         _globalVariables,
-        _historyTo(chatId, leaf),
+        current ? selectedHistory : _historyTo(chatId, leaf),
         _config,
         _clock(),
         _random,
@@ -3986,6 +4002,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     required bool narrator,
     String? speaker,
     _GroupView? groupView,
+    List<StoredNode>? Function(String? leaf)? capturedHistory,
     StoredCharacter? actor,
     Map<String, Object?>? settingsOverride,
     TavernModelConfig? configOverride,
@@ -4055,7 +4072,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       previousConfig: previousGameplay,
     );
     cancellation?.check();
-    final history = _historyTo(chatId, leaf);
+    final history = capturedHistory?.call(leaf) ?? _historyTo(chatId, leaf);
     final presetRaw = _map(settings['preset']);
     final preset = ChatPreset({
       ...(presetRaw.isEmpty ? ChatPreset.stDefault().raw : presetRaw),
@@ -5143,7 +5160,9 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       }),
     );
     StreamSubscription<({ModelDelta delta, String? text})>? subscription;
-    final requestCancellation = _gameplayRequestCancellation(this, turn.gameplayAdmission, turn.cancellation);
+    final requestCancellation = _ModelRequestCancellation(
+      _gameplayRequestCancellation(this, turn.gameplayAdmission, turn.cancellation),
+    );
     final requestContext = request == null && turn.spreset == null
         ? null
         : ModelRequestContext(
@@ -5317,6 +5336,9 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       );
       _adoptPromptWindow(turn);
       await completed.future;
+    } catch (_) {
+      requestCancellation.cancel();
+      rethrow;
     } finally {
       requestContext?.closeObservations();
       turn.flushTimer?.cancel();
@@ -6024,6 +6046,26 @@ class _NativeGlobals extends MapBase<String, Object?> {
     } else {
       values.remove(write.key);
     }
+  }
+}
+
+// Aborting a failed response must not mark its whole turn as stopped.
+final class _ModelRequestCancellation extends ModelCancellation {
+  _ModelRequestCancellation(this.parent);
+
+  final ModelCancellation parent;
+  late final Future<void> _whenCancelled = Future.any([parent.whenCancelled, super.whenCancelled]);
+
+  @override
+  bool get isCancelled => parent.isCancelled || super.isCancelled;
+
+  @override
+  Future<void> get whenCancelled => _whenCancelled;
+
+  @override
+  void check() {
+    super.check();
+    parent.check();
   }
 }
 

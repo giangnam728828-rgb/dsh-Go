@@ -161,17 +161,58 @@ MemoryRow unknownHostSnapshot(MemoryRow delivery, {String? instanceId, String ga
 };
 
 void main() {
+  test('confirmed screen usage survives an older reader consuming its receipt', () {
+    final directory = Directory.systemTemp.createTempSync('screen-usage-downgrade-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final path = '${directory.path}/memory.sqlite';
+    CompanionMemoryStore open() => CompanionMemoryStore(sqlite3.open(path), nowMilliseconds: () => 8000);
+    final store = open();
+    const usage = {'terminal': 'complete', 'input_uncached': 2, 'output_tokens': 3};
+    late final String id;
+    try {
+      id = store.reserveRequest(category: 'chat', provider: 'owner', model: 'screen', inputTokens: 2, outputTokens: 3)!;
+      store.markRequestUncertain(id);
+      expect(store.deferScreenUsage(archiveId: store.archive['id']! as String, requestId: id,
+          provider: 'owner', model: 'screen', usage: usage, observedSentAtMs: 6900), isTrue);
+      // An earlier version reads the supplier's object, records it, then removes this row.
+      final journal = sqlite3.open('$path.screen-usage.sqlite');
+      try {
+        final saved = journal.select('SELECT * FROM receipts WHERE request_id=?', [id]).single;
+        final raw = jsonDecode(saved['raw_usage'] as String);
+        expect(raw, usage);
+        store.recordUsage(id, raw as Map<String, Object?>);
+        journal.execute('DELETE FROM receipts WHERE request_id=?', [id]);
+      } finally {
+        journal.close();
+      }
+      expect(store.requests().single['terminal'], 'dispatch_unknown');
+    } finally {
+      store.close();
+    }
+    for (var i = 0; i < 2; i++) {
+      final reopened = open();
+      try {
+        final row = reopened.requests().single;
+        expect([row['id'], row['sent_at_ms'], row['terminal'], row['raw_usage']],
+            [id, 6900, 'complete', usage]);
+      } finally {
+        reopened.close();
+      }
+    }
+  });
+
   late Directory directory;
   late Database database;
   late CompanionMemoryStore store;
   var now = 1000000;
   var nextId = 0;
+  var requestBudget = const CompanionMemoryBudget();
   final forcedIds = <String>[];
   String id() =>
       forcedIds.isEmpty ? '00000000-0000-4000-8000-${(++nextId).toString().padLeft(12, '0')}' : forcedIds.removeAt(0);
   void open() {
     database = sqlite3.open('${directory.path}/memory.sqlite');
-    store = CompanionMemoryStore(database, nowMilliseconds: () => now, createId: id);
+    store = CompanionMemoryStore(database, nowMilliseconds: () => now, createId: id, requestBudget: requestBudget);
   }
 
   void reopen() {
@@ -218,6 +259,7 @@ void main() {
     directory = await Directory.systemTemp.createTemp('companion-memory-flow-');
     now = 1000000;
     nextId = 0;
+    requestBudget = const CompanionMemoryBudget();
     forcedIds.clear();
     open();
   });
@@ -227,6 +269,53 @@ void main() {
   });
 
   group('durable source and ordered queue', () {
+    for (final host in [false, true]) {
+      for (final after in ['same', 'edit', 'delete', 'later control']) {
+        test('cold reply after an in-turn forget: host=$host, $after', () {
+          store.saveManual(const CompanionMemory(id: manualCard, text: '以前喜欢红色。'),
+              expectedRowRev: null, currentValueChange: true, realityKnown: true);
+          final source = submit('question', '把那条颜色偏好忘掉，聊天原文留着。');
+          final turn = store.beginAgentTurn(messageId: 'question', expectedSourceRev: 1,
+              shownCardRevisions: {manualCard: store.cards().single['row_rev']! as int});
+          final forgotten = store.applyAgentMemoryTool(turnId: turn['id']! as String, callId: 'forget-color',
+              toolName: 'forget', input: {'card': manualCard});
+          expect(forgotten.applied, isTrue);
+          expect(store.archive['history_after_seq']! as int, greaterThanOrEqualTo(source['first_seq']! as int));
+          final request = host ? 'host-1' : reserve(category: 'chat', input: 2, output: 1)!;
+          if (!host) store.markRequestSent(request);
+          final when = DateTime.fromMillisecondsSinceEpoch(now, isUtc: true);
+          const words = '好的，那条偏好已经忘掉。';
+          final replyId = 'reply:question:$request';
+          final lock = sqlite3.open(store.databasePath)..execute('BEGIN IMMEDIATE');
+          database.execute('PRAGMA busy_timeout=0');
+          try {
+            expect(() => store.submitMessage(id: replyId, role: 'assistant', text: words, sessionId: 'room-a',
+                saidAtUtc: now, offsetMinutes: 0, expectedControlRevision: forgotten.controlRevision),
+                throwsA(isA<SqliteException>().having((e) => e.resultCode, 'SQLite result', SqlError.SQLITE_BUSY)));
+            final kept = host
+                ? store.deferConfirmedHostReply(source: source, requestId: request,
+                    controlRevision: forgotten.controlRevision, text: words, saidAt: when)
+                : store.deferCompletedChatReply(source: source, requestId: request,
+                    controlRevision: forgotten.controlRevision, text: words, saidAt: when,
+                    provider: 'deepseek', model: 'deepseek-flash', usage: usage(input: 2, output: 1));
+            expect(kept, isTrue);
+          } finally {
+            lock.close();
+          }
+          if (after == 'edit') store.editMessage(id: 'question', expectedSourceRev: 1, text: '我改了这个问题。');
+          if (after == 'delete') store.deleteMessage(id: 'question', expectedSourceRev: 1);
+          if (after == 'later control') {
+            store.saveManual(CompanionMemory(id: id(), text: '另一条偏好。'),
+                expectedRowRev: null, currentValueChange: true, realityKnown: true);
+          }
+          reopen();
+          expect(store.messages().where((m) => m['id'] == replyId).map((m) => m['text']),
+              after == 'same' ? [words] : isEmpty);
+          expect(store.cards().where((c) => c['id'] == manualCard), isEmpty);
+        });
+      }
+    }
+
     test('a new light conversation persists its identity and keeps old visible history out of the model', () {
       final first = store.lightSessionId;
       expect(first, startsWith('light:'));
@@ -684,7 +773,7 @@ void main() {
       expect(store.commitExtraction(second, parsed(second)), isFalse);
     });
 
-    test('model history and future extraction respect the first-sequence cutoff across rooms', () {
+    test('model history cutoff leaves unrelated pending extraction intact across rooms', () {
       submit('kept', '我学长笛');
       final initial = batch();
       expect(
@@ -704,7 +793,7 @@ void main() {
       expect(store.messages(), hasLength(4));
       expect(store.messages(forModel: true).map((row) => row['id']), ['new']);
       expect(store.messages(sessionId: 'room-b', limit: 1).single['id'], 'control');
-      expect(batch().sources.map((row) => row['id']), ['new']);
+      expect(batch().sources.map((row) => row['id']), ['control', 'old', 'new']);
       expect(
         store.cards().single['text'],
         '我学长笛',
@@ -1374,6 +1463,7 @@ void main() {
           mixed['text'],
         ]);
         final coffeeBefore = store.cards().singleWhere((card) => card['id'] == coffee['id']);
+        store.setRequestBudget(const CompanionMemoryBudget(dailyOutputTokens: 3000));
         for (var i = 0; i < 3; i++) {
           expect(reserve(), isNotNull);
         }
@@ -1413,7 +1503,7 @@ void main() {
         expect(edited['first_seq'], mixed['first_seq']);
         expect(store.messages().first['text'], '我周五复诊，周日去公园。');
         expect(store.messages().first['extraction_reason'], 'history_cutoff');
-        expect(batch().sources.map((source) => source['id']), ['after']);
+        expect(batch().sources.map((source) => source['id']), ['waiting', 'after']);
         expect(select('咖啡').ids, hasLength(1));
       },
     );
@@ -2157,7 +2247,7 @@ void main() {
       final originalArchive = store.archive;
       restoreOldMemorySchema(database, 2);
       reopen();
-      expect(database.select('PRAGMA user_version').single['user_version'], 17);
+      expect(database.select('PRAGMA user_version').single['user_version'], 24);
       expect(store.archive, originalArchive);
       expect(store.cards().single, {...card, 'cleanup_history_complete': 0});
       expect(store.messages().single['text'], '我学长笛');
@@ -2251,6 +2341,212 @@ void main() {
       observedAt: now,
     );
 
+    void settle(MemoryRow row) {
+      store.importHostChatUsage(
+        deliveryId: row['id'] as String,
+        snapshot: hostSnapshot(row, [], gaps: const ['no-call-observed']),
+      );
+    }
+
+    for (final damage in [false, true]) {
+      test('new Host usage waits until its older journal is read or moved (damaged: $damage)', () async {
+        database.select('PRAGMA journal_mode=WAL');
+        final first = delivery(), second = delivery(request: 'rpc-2');
+        void defer(MemoryRow row, String id) {
+          expect(store.deferHostChatUsage(archiveId: store.archiveId, deliveryId: row['id']! as String,
+            snapshot: hostSnapshot(row, [hostReceipt(id: id, requestIds: [row['request_id']! as String])]),
+            delivery: row), isTrue);
+        }
+        final legacy = File('${store.databasePath}.screen-usage.sqlite');
+        final recent = File('${store.databasePath}.host-usage.sqlite');
+        defer(first, 'older');
+        recent.renameSync(legacy.path);
+        defer(second, 'newer');
+        // Keep the later WAL open so revoking directory writes only prevents
+        // moving the older database. The newer receipts can still be replayed.
+        final reader = sqlite3.open(recent.path);
+        reader.select('SELECT * FROM observed_host_usage');
+        addTearDown(reader.close);
+        if (damage) legacy.writeAsBytesSync(utf8.encode('damaged journal'));
+        final restricted = damage ? directory.path : legacy.path;
+        final mode = FileStat.statSync(restricted).mode & 511;
+        expect((await Process.run('chmod', [damage ? '0500' : '0000', restricted])).exitCode, 0);
+        try {
+          if (damage) {
+            final probe = File('${directory.path}/write-probe');
+            try {
+              probe.createSync();
+            } on FileSystemException {
+              // This account cannot move a damaged database out of this directory.
+            }
+            if (probe.existsSync()) {
+              markTestSkipped('The account bypasses the directory write restriction');
+              return;
+            }
+          } else {
+            try {
+              sqlite3.open(legacy.path, mode: OpenMode.readWrite).close();
+              markTestSkipped('The account can still open the restricted file');
+              return;
+            } on SqliteException catch (error) {
+              expect(error.resultCode, SqlError.SQLITE_CANTOPEN);
+            }
+          }
+          expect(store.retryDeferredHostChatUsage(), isFalse);
+          expect(store.requests(), isEmpty, reason: 'the newer journal must wait');
+        } finally {
+          expect((await Process.run('chmod', [mode.toRadixString(8), restricted])).exitCode, 0);
+        }
+        expect(store.retryDeferredHostChatUsage(), isTrue);
+        expect(store.requests(), hasLength(damage ? 1 : 2));
+        expect(store.retryDeferredHostChatUsage(), isFalse);
+        if (damage) {
+          final aside = directory.listSync().whereType<File>().singleWhere((f) => f.path.contains('.unreadable-'));
+          expect(aside.readAsStringSync(), 'damaged journal');
+        }
+      }, skip: Platform.isWindows ? 'Uses POSIX filesystem permissions' : false);
+    }
+
+    test('an open main archive waits for Host observations hidden by directory permissions', () async {
+      database.select('PRAGMA journal_mode=WAL');
+      final first = delivery(), second = delivery(request: 'rpc-2');
+      MemoryRow snapshot(MemoryRow row, String id) =>
+          hostSnapshot(row, [hostReceipt(id: id, requestIds: [row['request_id']! as String])]);
+      expect(store.deferHostChatUsage(archiveId: store.archiveId, deliveryId: first['id']! as String,
+          snapshot: snapshot(first, 'older'), delivery: first), isTrue);
+      final legacy = File('${store.databasePath}.screen-usage.sqlite');
+      File('${store.databasePath}.host-usage.sqlite').renameSync(legacy.path);
+      final mode = directory.statSync().mode & 511;
+      expect((await Process.run('chmod', ['0000', directory.path])).exitCode, 0);
+      try {
+        if (legacy.existsSync()) {
+          markTestSkipped('The account can traverse the restricted directory');
+          return;
+        }
+        expect(() => legacy.openSync(), throwsA(isA<PathAccessException>()));
+        expect(() => store.retainObservedHostChatUsage(second, snapshot(second, 'newer'), now),
+            throwsA(isA<SqliteException>()));
+        expect(store.requests(), isEmpty);
+      } finally {
+        expect((await Process.run('chmod', [mode.toRadixString(8), directory.path])).exitCode, 0);
+      }
+      expect(store.retainObservedHostChatUsage(second, snapshot(second, 'newer'), now), isTrue);
+      expect(store.requests(), hasLength(2));
+    }, skip: Platform.isWindows ? 'Uses POSIX filesystem permissions' : false);
+
+    test('a full fallback journal retains the observed Host snapshot for retry', () {
+      final seed = delivery(request: 'empty'), incoming = delivery();
+      expect(store.deferHostChatUsage(archiveId: store.archiveId, deliveryId: seed['id']! as String,
+          snapshot: hostSnapshot(seed, [], gaps: const ['no-call-observed']), delivery: seed), isTrue);
+      store.retryDeferredHostChatUsage();
+      final observed = now, receipt = hostReceipt(id: 'waiting');
+      final snapshot = hostSnapshot(incoming, [receipt]);
+      final side = sqlite3.open('${store.databasePath}.host-usage.sqlite');
+      addTearDown(side.close);
+      // The next automatic rowid exceeds SQLite's signed range. The fallback
+      // opens a separate connection and receives a real SQLITE_FULL on INSERT.
+      side.execute('''
+        CREATE TABLE saturated(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO saturated VALUES(9223372036854775807);
+        CREATE TRIGGER no_space BEFORE INSERT ON observed_host_usage BEGIN
+          INSERT INTO saturated VALUES(NULL);
+        END;
+      ''');
+      expect(() => side.execute('INSERT INTO saturated VALUES(NULL)'),
+          throwsA(isA<SqliteException>().having((e) => e.resultCode, 'SQLite code', SqlError.SQLITE_FULL)));
+      final writer = sqlite3.open(store.databasePath);
+      try {
+        writer.execute('BEGIN IMMEDIATE');
+        expect(store.retainObservedHostChatUsage(incoming, snapshot, observed), isNull);
+        expect(store.requests(), isEmpty);
+        side.execute('DROP TRIGGER no_space');
+        expect(store.retainObservedHostChatUsage(incoming, snapshot, observed), isFalse);
+        expect(side.select('SELECT observed_at_ms FROM observed_host_usage').single['observed_at_ms'], observed);
+      } finally {
+        writer.close();
+      }
+      now += 60000;
+      reopen();
+      store.retryDeferredHostChatUsage();
+      final saved = store.requests().single;
+      expect([saved['receipt_id'], saved['observed_at_ms'], saved['raw_usage']], ['waiting', observed, receipt['usage']]);
+      expect(store.retryDeferredHostChatUsage(), isFalse);
+    });
+
+    for (final link in [false, true]) {
+      test('a directory at the journal path does not block a later observation (link: $link)', () {
+        final a = delivery();
+        final b = delivery(request: 'rpc-2');
+        final path = store.databasePath;
+        if (link) {
+          final target = Directory('${directory.path}/journal-dir')..createSync();
+          Link('$path.host-usage.sqlite').createSync(target.path);
+        } else {
+          Directory('$path.host-usage.sqlite').createSync();
+        }
+        final main = sqlite3.open(path);
+        try {
+          database.execute('PRAGMA busy_timeout=0');
+          main.execute('BEGIN IMMEDIATE');
+          expect(
+            () => store.retainObservedHostChatUsage(a, hostSnapshot(a, [hostReceipt()]), now),
+            throwsA(isA<SqliteException>()),
+          );
+          main.execute('COMMIT');
+          final seen = hostSnapshot(b, [hostReceipt(id: 'second', requestIds: ['rpc-2'])]);
+          expect(store.retainObservedHostChatUsage(b, seen, now), isTrue);
+          expect(store.requests().single['receipt_id'], 'second');
+        } finally {
+          main.close();
+        }
+      }, skip: link && Platform.isWindows ? 'Uses POSIX directory symlinks' : false);
+    }
+
+    for (final keepOne in [false, true]) {
+      test('reconnect reads ${keepOne ? 'one old' : 'no'} pending root without visiting settled history', () {
+        final wanted = [if (keepOne) delivery()];
+        int pages() =>
+            database.status(StatusParameter.cacheHit).current + database.status(StatusParameter.cacheMiss).current;
+        int readQueue() {
+          final start = pages();
+          final rows = store.pendingHostChatDeliveries('host-a');
+          final reads = pages() - start;
+          expect(rows, wanted);
+          return reads;
+        }
+
+        final small = readQueue();
+        for (var i = 0; i < 256; i++) {
+          now++;
+          settle(delivery(request: 'closed-$i'));
+          delivery(host: 'host-b', request: 'open-$i');
+        }
+        expect(readQueue(), lessThanOrEqualTo(small + 12));
+      });
+    }
+
+    test('reconnect keeps host, all open states, observation time and ID after cold open', () {
+      forcedIds.addAll(['z-first', 'a-running', 'b-unknown', 'c-other']);
+      final first = delivery();
+      now--;
+      final running = delivery(request: 'running');
+      now++;
+      final unknown = delivery(request: 'unknown');
+      final other = delivery(host: 'host-b');
+      store.importHostChatUsage(
+        deliveryId: running['id'] as String,
+        snapshot: hostSnapshot(running, [], state: 'running', revision: 4),
+      );
+      store.importHostChatUsage(deliveryId: unknown['id'] as String, snapshot: unknownHostSnapshot(unknown));
+      final rows = store.pendingHostChatDeliveries('host-a');
+      expect(rows.map((row) => row['id']), [running['id'], unknown['id'], first['id']]);
+      expect(rows.map((row) => row['state']), ['running', 'unknown', 'pending']);
+      settle(running);
+      reopen();
+      expect(store.pendingHostChatDeliveries('host-a').map((row) => row['id']), [unknown['id'], first['id']]);
+      expect(store.pendingHostChatDeliveries('host-b'), [other]);
+    });
+
     test('a body-free delivery survives restart without inventing one charged request', () {
       final first = delivery();
       expect(first['state'], 'pending');
@@ -2274,7 +2570,7 @@ void main() {
         throwsA(isA<DshRemoteException>()),
       );
       expect(store.requests(), isEmpty);
-      expect(database.select('PRAGMA user_version').single['user_version'], 17);
+      expect(database.select('PRAGMA user_version').single['user_version'], 24);
     });
 
     test('v3 upgrade preserves sources and existing once-only local receipts', () {
@@ -2467,6 +2763,48 @@ void main() {
       );
     });
 
+    test('a late unknown response cannot requeue a settled Host delivery', () {
+      final owner = delivery();
+      final id = owner['id'] as String;
+      final settled = hostSnapshot(owner, [hostReceipt()], revision: 5);
+      expect(store.importHostChatUsage(deliveryId: id, snapshot: settled), isTrue);
+      final coverage = store.hostChatDeliveries().single;
+      final receipts = store.requests();
+      for (final late in [
+        unknownHostSnapshot(owner),
+        unknownHostSnapshot(owner, instanceId: 'next-instance', gap: 'instance-changed'),
+      ]) {
+        expect(store.importHostChatUsage(deliveryId: id, snapshot: late), isFalse);
+        reopen();
+        expect(store.hostChatDeliveries().single, coverage);
+        expect(store.pendingHostChatDeliveries('host-a'), isEmpty);
+        expect(store.requests(), receipts);
+      }
+    });
+
+    test('a repeated settled snapshot restores a previously requeued delivery', () {
+      final owner = delivery();
+      final id = owner['id'] as String;
+      final settled = hostSnapshot(owner, [hostReceipt()], revision: 5);
+      store.importHostChatUsage(deliveryId: id, snapshot: settled);
+      final receipts = store.requests();
+      // Older versions kept the positive snapshot but requeued it on a late read.
+      database.execute(
+        "UPDATE memory_host_chat_deliveries SET state='unknown',unknown_gaps=?,unknown_instance_id=? WHERE id=?",
+        ['["instance-changed"]', 'next-instance', id],
+      );
+      reopen();
+      expect(store.importHostChatUsage(deliveryId: id, snapshot: settled), isTrue);
+      expect(store.importHostChatUsage(deliveryId: id, snapshot: settled), isFalse);
+      reopen();
+      final coverage = store.hostChatDeliveries().single;
+      expect(coverage['state'], 'settled');
+      expect(coverage['unknown_gaps'], isNull);
+      expect(coverage['unknown_instance_id'], isNull);
+      expect(store.pendingHostChatDeliveries('host-a'), isEmpty);
+      expect(store.requests(), receipts);
+    });
+
     test('generic normalized observations keep physical count and raw charge components unknown', () {
       final owner = delivery();
       final generic = hostReceipt(
@@ -2608,7 +2946,122 @@ void main() {
     });
   });
 
+  group('default maintenance allowance', () {
+    test('multi-round extraction keeps room for later conversations in the same day', () {
+      for (var conversation = 0; conversation < 8; conversation++) {
+        for (final input in [6000, 12000, 12000]) {
+          final request = reserve(input: input);
+          expect(request, isNotNull, reason: 'conversation $conversation still needs its complete tool loop');
+          store.markRequestSent(request!);
+          store.finishRequest(request, terminal: 'complete');
+        }
+      }
+      expect(store.requests(), hasLength(24));
+      expect(store.requests().fold<int>(0, (sum, row) => sum + (row['reserved_input'] as int)), 240000);
+    });
+
+    test('previously observed auxiliary spend does not silently block the rest of the month', () {
+      final request = reserve()!;
+      store.markRequestSent(request);
+      store.recordUsage(request, usage(input: 1500000, read: 0, write: 0, output: 0));
+      store.finishRequest(request, terminal: 'complete');
+      now += 86400000;
+      expect(reserve(), isNotNull, reason: 'the old three-yuan ceiling must not stop later memory work');
+      expect(store.requests().first['estimated_cny'], 3);
+    });
+
+    test('changing the allowance applies to new requests and keeps existing receipts', () {
+      store.setRequestBudget(const CompanionMemoryBudget(dailyInputTokens: 6000, dailyOutputTokens: 800));
+      final request = reserve()!;
+      store.markRequestSent(request);
+      store.finishRequest(request, terminal: 'complete');
+      final before = store.requests();
+      expect(reserve(), isNull);
+      store.setRequestBudget(const CompanionMemoryBudget(dailyInputTokens: 12000, dailyOutputTokens: 1600));
+      expect(reserve(), isNotNull);
+      expect(store.requests().first, before.single);
+      expect(reserve(input: 1, output: 0), isNull);
+      expect(reserve(input: 0, output: 1), isNull);
+      expect(reserve(category: 'chat'), isNotNull);
+    });
+
+    for (final (limit, dispatch, days) in [
+      ('calls', 'sent', 1), ('tokens', 'uncertain', 1), ('cost', 'confirmed by host', 30),
+    ]) {
+      test('a clock correction keeps the physical request allowance for $limit', () {
+        const day = Duration.millisecondsPerDay;
+        final observed = DateTime.utc(2026, 12, 4, 14).millisecondsSinceEpoch;
+        final window = days * day;
+        final early = observed - window - 2 * day;
+        requestBudget = switch (limit) {
+          'calls' => const CompanionMemoryBudget(dailyExtractRequests: 1),
+          'tokens' => const CompanionMemoryBudget(dailyOutputTokens: 12),
+          _ => const CompanionMemoryBudget(monthlyCny: 1),
+        };
+        store.setRequestBudget(requestBudget);
+        String? request() => reserve(
+          category: limit == 'calls' ? 'extract' : 'notice',
+          input: 10,
+          output: limit == 'cost' ? 65000 : 10,
+        );
+
+        now = observed - 2000;
+        final original = request()!;
+        if (dispatch == 'confirmed by host') {
+          now = observed;
+          store.markRequestUncertain(original);
+        }
+        now = early;
+        if (dispatch == 'uncertain') {
+          store.markRequestUncertain(original);
+        } else {
+          store.markRequestSent(original);
+          store.finishRequest(original, terminal: 'complete');
+        }
+        final first = store.requests().single;
+        reopen();
+        // If the correction lasts, the earlier clock can serve a fresh request after its window.
+        now = early + window;
+        store.finishRequest(request()!, terminal: 'not_sent');
+        // When the clock returns, the original reservation or later Host handoff is recent again.
+        now = observed + 1000;
+        expect(request(), isNull);
+        final last = dispatch == 'confirmed by host' ? observed : observed - 2000;
+        now = last + window - 1;
+        expect(request(), isNull);
+        now++;
+        expect(request(), isNotNull);
+        expect(store.requests().singleWhere((row) => row['id'] == original), first);
+      });
+    }
+
+    test('an invalid settings value leaves the current allowance in place', () {
+      final before = store.requestBudget;
+      for (final invalid in [
+        const CompanionMemoryBudget(dailyExtractRequests: -1),
+        const CompanionMemoryBudget(dailyInputTokens: -1),
+        const CompanionMemoryBudget(dailyOutputTokens: -1),
+        const CompanionMemoryBudget(monthlyCny: -1),
+      ]) {
+        expect(() => store.setRequestBudget(invalid), throwsArgumentError);
+        expect(store.requestBudget, same(before));
+      }
+    });
+  });
+
   group('request receipts and rolling reservations', () {
+    setUp(() {
+      // Keep these receipt/window boundary cases small and independent of the
+      // default capacity for a full day of multi-round maintenance.
+      requestBudget = const CompanionMemoryBudget(
+        dailyExtractRequests: 10,
+        dailyInputTokens: 24000,
+        dailyOutputTokens: 3000,
+        monthlyCny: 3,
+      );
+      store.setRequestBudget(requestBudget);
+    });
+
     test('normalized output overrun closes the actual auxiliary budget without pretending raw usage is known', () {
       final request = reserve()!;
       store.markRequestUncertain(request);
@@ -2903,6 +3356,63 @@ void main() {
       expect(reserve(), isNull);
       store.finishRequest(unknown, terminal: 'not_sent');
       expect(reserve(), isNotNull, reason: 'an explicit dispatched=false acknowledgement releases the unknown attempt');
+    });
+
+    for (final (label, finished, sent, expected) in [
+      ('complete', true, true, 'complete'),
+      ('max_tokens', true, true, 'max_tokens'),
+      ('refusal', true, true, 'refusal'),
+      ('tool_calls', true, true, 'tool_calls'),
+      ('tool-calls', true, true, 'tool-calls'),
+      ('tool-calls', false, true, 'interrupted'),
+      ('tool-calls', true, false, 'dispatch_unknown'),
+      ('incomplete', false, true, 'interrupted'),
+      ('complete', true, false, 'dispatch_unknown'),
+    ]) {
+      test('cold open respects the stored final outcome $label (sent: $sent, complete: $finished)', () {
+        final request = reserve(category: 'chat')!;
+        if (sent) {
+          store.markRequestSent(request);
+        } else {
+          store.markRequestUncertain(request);
+        }
+        final raw = {...usage(input: 12, read: 0, write: 0, output: 8, complete: finished),
+          'terminal': label, 'stop_reason': label == 'complete' ? 'end_turn' : label};
+        store.recordUsage(request, raw);
+        final original = store.requests().single;
+        // The process stopped after committing the usage, before finishing the request.
+        for (var i = 0; i < 2; i++) {
+          reopen();
+          final row = store.requests().single;
+          expect(row, {...original,
+            'state': finished && sent ? 'finished' : 'interrupted', 'terminal': expected,
+          });
+        }
+      });
+    }
+
+    test('cold open repairs a complete Host tool receipt marked interrupted by an older reader', () {
+      final id = reserve(category: 'chat')!;
+      store.markRequestSent(id);
+      final raw = {...usage(input: 12, read: 0, write: 0, output: 8), 'terminal': 'tool-calls', 'stop_reason': 'tool_use'};
+      store.recordUsage(id, raw);
+      database.execute("UPDATE memory_requests SET state='interrupted',terminal='interrupted' WHERE id=?", [id]);
+      final old = store.requests().single;
+      for (var i = 0; i < 2; i++) {
+        reopen();
+        expect(store.requests().single, {...old, 'state': 'finished', 'terminal': 'tool-calls'});
+      }
+    });
+
+    test('an unreadable old receipt leaves saved chat accessible on cold open', () {
+      submit('saved-message', '上次看到这里。');
+      final request = reserve(category: 'chat')!;
+      store.markRequestSent(request);
+      database.execute("UPDATE memory_requests SET raw_usage=x'FF' WHERE id=?", [request]);
+      reopen();
+      expect(store.messages().single['text'], '上次看到这里。');
+      final receipt = database.select('SELECT state,terminal,hex(raw_usage) AS raw FROM memory_requests').single;
+      expect([receipt['state'], receipt['terminal'], receipt['raw']], ['interrupted', 'interrupted', 'FF']);
     });
 
     test('unknown dispatch can gain observed-send evidence without inventing an earlier send time', () {

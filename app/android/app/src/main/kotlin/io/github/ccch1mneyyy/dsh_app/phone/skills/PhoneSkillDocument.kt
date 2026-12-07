@@ -46,7 +46,37 @@ internal data class PhoneSkillDocument(
         }
     }
 
+    /** Decode the header once while leaving the five sections for callers that need them. */
+    class Markdown(markdown: String, private val importing: Boolean = false) {
+        private val lines: List<String>
+        private val end: Int
+        val metadata: Map<String, String>
+
+        init {
+            val extra = if (importing) 0 else MAX_STATE_GROWTH
+            if (markdown.length > MAX_MARKDOWN_LENGTH + extra) invalidSkill("Skill is too long.")
+            val text = if (importing) markdown.removePrefix("\uFEFF") else markdown
+            lines = text.replace("\r\n", "\n").lines()
+            end = endOfHeader(lines)
+            metadata = header(lines, end, importing)
+            if (markdown.length > MAX_MARKDOWN_LENGTH) {
+                // Keep the original trial budget when only the generated state value grows.
+                // Quoting and whitespace still count; only a valid header can grant this allowance.
+                val growth = when (metadata["state"]) {
+                    "active" -> 1
+                    "suspended" -> MAX_STATE_GROWTH
+                    else -> 0
+                }
+                if (markdown.length > MAX_MARKDOWN_LENGTH + growth) invalidSkill("Skill is too long.")
+            }
+        }
+
+        fun document(): PhoneSkillDocument = parseSections(lines, end, metadata, importing)
+    }
+
     companion object {
+        private const val MAX_MARKDOWN_LENGTH = 32 * 1024
+        private const val MAX_STATE_GROWTH = 4 // suspended is four characters longer than trial.
         val chineseHeadings = linkedMapOf("entry" to "入口", "steps" to "步骤", "pitfalls" to "容易出错的地方",
             "success" to "怎样算办成", "handoff" to "什么时候停下交给你")
         val englishHeadings = linkedMapOf("entry" to "Entry", "steps" to "Steps", "pitfalls" to "Pitfalls",
@@ -56,11 +86,6 @@ internal data class PhoneSkillDocument(
         val legacyName = Regex("phone-task-[a-f0-9]{32}")
         private val slug = Regex("phone-[a-z]+(?:-[a-z]+)*")
         fun validName(value: String) = value.length <= 64 && slug.matches(value) && !legacyName.matches(value)
-
-        private fun lines(markdown: String): List<String> {
-            if (markdown.length > 32 * 1024) invalidSkill("Skill is too long.")
-            return markdown.replace("\r\n", "\n").lines()
-        }
 
         private fun endOfHeader(lines: List<String>): Int {
             if (lines.firstOrNull() != "---") invalidSkill("Expected frontmatter.")
@@ -81,11 +106,12 @@ internal data class PhoneSkillDocument(
             return value
         }
 
-        private fun header(lines: List<String>, end: Int): Map<String, String> {
+        private fun header(lines: List<String>, end: Int, importing: Boolean): Map<String, String> {
             val result = linkedMapOf<String, String>()
             for (line in lines.subList(1, end)) {
                 if (line.isBlank()) continue
-                val key = line.substringBefore(':')
+                val rawKey = line.substringBefore(':')
+                val key = if (importing && rawKey == "whenToUse") "when-to-use" else rawKey
                 if (!line.contains(':') || key !in fields || result.containsKey(key)) invalidSkill("Invalid frontmatter field.")
                 val value = line.substringAfter(':').trim()
                 result[key] = if (key == "apps") value else scalar(value)
@@ -93,15 +119,11 @@ internal data class PhoneSkillDocument(
             return result
         }
 
-        fun metadata(markdown: String): Map<String, String> {
-            val lines = lines(markdown)
-            return header(lines, endOfHeader(lines))
-        }
+        fun metadata(markdown: String): Map<String, String> = Markdown(markdown).metadata
 
-        fun parseMarkdown(markdown: String): PhoneSkillDocument {
-            val lines = lines(markdown)
-            val end = endOfHeader(lines)
-            val meta = header(lines, end)
+        fun parseMarkdown(markdown: String): PhoneSkillDocument = Markdown(markdown).document()
+
+        private fun parseSections(lines: List<String>, end: Int, meta: Map<String, String>, importing: Boolean): PhoneSkillDocument {
             fun field(name: String) = meta[name]?.takeIf { it.isNotBlank() }
                 ?: invalidSkill("Missing " + name + ".")
             val appList = field("apps")
@@ -111,7 +133,14 @@ internal data class PhoneSkillDocument(
             }
             val body = lines.drop(end + 1)
             val starts = body.indices.filter { body[it].startsWith("## ") }
-            val headings = starts.map { body[it].removePrefix("## ").trim() }
+            val headings = starts.map {
+                val heading = body[it].removePrefix("## ").trim()
+                if (importing) when (heading) {
+                    "前提" -> chineseHeadings.getValue("entry")
+                    "流程" -> chineseHeadings.getValue("steps")
+                    else -> heading
+                } else heading
+            }
             val keys = when (headings) {
                 englishHeadings.values.toList() -> englishHeadings
                 chineseHeadings.values.toList() -> chineseHeadings
@@ -128,7 +157,7 @@ internal data class PhoneSkillDocument(
 }
 
 internal fun skillFingerprint(markdown: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(markdown.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    .digest(markdown.toByteArray(Charsets.UTF_8)).toHexString()
 
 /** Exact original bytes for compare-and-set; only sanitized versions are ever used for a diff. */
 internal data class PhoneSkillBase(val name: String, val body: String, val fingerprint: String, val draftId: String? = null)

@@ -1,11 +1,13 @@
 import 'dart:io';
 
+import 'package:dsh_app/companion/companion_float.dart';
 import 'package:dsh_app/companion/companion_local.dart';
 import 'package:dsh_app/companion/companion_memory.dart';
 import 'package:dsh_app/companion/companion_reminder.dart';
 import 'package:dsh_app/l10n/gen/app_localizations.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/ui/companion/companion_drawer_row.dart';
 import 'package:dsh_app/ui/companion/companion_tasks_page.dart';
 import 'package:dsh_app/ui/shell/system_entry_host.dart';
 import 'package:dsh_app/ui/theme/app_icons.dart';
@@ -167,6 +169,120 @@ void main() {
     expect(store.messages().single['text'], '明早八点提醒我');
   });
 
+  for (final (phoneZone, wording, expectedDate, expectedZone, expectedHourUtc) in [
+    ('America/Los_Angeles', '明天早上八点', '2026-03-09', 'America/Los_Angeles', 15),
+    ('Asia/Singapore', '明天早上八点 America/Los_Angeles', null, 'America/Los_Angeles', 15),
+    ('Asia/Singapore', '明天早上八点', null, 'America/Los_Angeles', 15),
+    ('Asia/Singapore', '明天早上八点 Asia/Singapore', '2026-03-10', 'Asia/Singapore', 0),
+    ('Asia/Singapore', '2026-03-10 08:00', '2026-03-10', 'America/Los_Angeles', 15),
+  ]) {
+    test('a relative reminder amendment uses one local date and zone ($phoneZone, $wording)', () async {
+      final originalTime = DateTime.utc(2026, 3, 20, 17);
+      resolution = {
+        'kind': 'unique',
+        'moments': [{'epochMs': originalTime.millisecondsSinceEpoch, 'offsetSeconds': -25200}],
+      };
+      final original = (await submit(await source('book', '2026-03-20 10:00 America/Los_Angeles提醒我带书。'))).task;
+      // At the same instant it is still March 8 in Los Angeles and already March 9 in Singapore.
+      clock = {
+        'utcMs': DateTime.utc(2026, 3, 8, 16, 30).millisecondsSinceEpoch,
+        'zoneId': phoneZone,
+        'offsetSeconds': phoneZone == 'Asia/Singapore' ? 28800 : -25200,
+      };
+      final day = expectedDate == '2026-03-09' ? 9 : 10;
+      final due = DateTime.utc(2026, 3, day, expectedHourUtc).millisecondsSinceEpoch;
+      resolution = {
+        'kind': 'unique',
+        'moments': [{'epochMs': due, 'offsetSeconds': expectedZone == 'Asia/Singapore' ? 28800 : -25200}],
+      };
+      final before = calls.where((c) => c.method == 'resolve').length;
+      final amendment = await source('amend-book', '把带书的提醒改到$wording。');
+      if (expectedDate == null) {
+        final command = parseCompanionReminders(amendment['text']! as String).single.command!;
+        final spec = await reminders.specification(amendment, command, previous: original);
+        expect(spec.zoneId, expectedZone);
+        expect(spec.localDate, isNull);
+        expect(spec.epochMs, isNull);
+        expect(spec.waitReason, 'date_missing');
+        await expectLater(submit(amendment, previous: original), throwsA(isA<DshRemoteException>()));
+        expect(store.task(original['task_id']! as String)!['task_rev'], original['task_rev']);
+      } else {
+        final updated = (await submit(amendment, previous: original)).task;
+        expect(updated['task_id'], original['task_id']);
+        expect(updated['zone_id'], expectedZone);
+        expect(updated['local_date'], expectedDate);
+        expect(updated['epoch_ms'], due);
+        expect(updated['wait_reason'], isNull);
+      }
+      expect(calls.where((c) => c.method == 'resolve').length - before, expectedDate == null ? 0 : 1);
+    });
+  }
+
+  for (final zone in ['', ' America/Los_Angeles']) {
+    test('an amendment without the target date keeps the registered alarm ($zone)', () async {
+      final task = (await submit(await source('original', _raw))).task;
+      registered(task);
+      final id = task['task_id']! as String;
+      clock = {'utcMs': 1772877000000, 'zoneId': 'Asia/Singapore', 'offsetSeconds': 28800};
+      final amendment = await source('amend', '把带钥匙的提醒改到明天早上八点$zone。');
+      final wakes = calls.where((call) => call.method == 'wake').length;
+      await expectLater(
+        submit(amendment, previous: store.task(id)),
+        throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', 'task.reminder_date_missing')),
+      );
+      expect(store.task(id), containsPair('task_rev', 1));
+      expect(store.task(id), containsPair('state', 'done'));
+      expect(store.task(id), containsPair('epoch_ms', task['epoch_ms']));
+      expect(store.taskForCommand('amend', 0), isNull);
+      expect(store.taskReceipts(id).map((row) => row['event_kind']), ['claimed', 'returned']);
+      expect(calls.where((call) => call.method == 'wake').length, wakes);
+    });
+  }
+
+  for (final prefix in ['', '请', '请帮我', '现实里']) {
+    testWidgets('editing a registered alarm asks for its target date before saving the amendment ($prefix)', (tester) async {
+      final task = (await submit(await source('original', _raw))).task;
+      registered(task);
+      final id = task['task_id']! as String;
+      clock = {'utcMs': 1772877000000, 'zoneId': 'Asia/Singapore', 'offsetSeconds': 28800};
+      owner = CompanionMemoryOwner(store, CompanionLocal.at(root));
+      await tester.pumpWidget(ProviderScope(
+        overrides: [activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null))],
+        child: MaterialApp(
+          theme: buildDarkTheme(),
+          localizationsDelegates: L10n.localizationsDelegates,
+          supportedLocales: L10n.supportedLocales,
+          locale: const Locale('zh'),
+          home: CompanionTasksPage(memory: owner, taskId: id),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final l10n = L10n.of(tester.element(find.byType(CompanionTasksPage)));
+      await tester.tap(find.text(l10n.companionReminderEdit));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField).at(1), '$prefix明天早上八点');
+      await tester.enterText(find.byType(TextFormField).at(2), '');
+      await tester.tap(find.text(l10n.commonSave));
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.companionReminderDateMissing), findsOneWidget);
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(store.messages(), hasLength(1));
+      expect(store.task(id), containsPair('task_rev', 1));
+      expect(store.task(id), containsPair('epoch_ms', task['epoch_ms']));
+      const next = 1773162000000;
+      resolution = {'kind': 'unique', 'moments': [{'epochMs': next, 'offsetSeconds': -25200}]};
+      await tester.enterText(find.byType(TextFormField).at(1), '${prefix}2026-03-10 10:00');
+      await tester.tap(find.text(l10n.commonSave));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(store.task(id), containsPair('task_rev', 2));
+      expect(store.task(id), containsPair('epoch_ms', next));
+      expect(store.messages(), hasLength(2));
+    expect(store.messages().last['text'], '${prefix}2026-03-10 10:00提醒我带钥匙');
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   test('D native wake acknowledgement alone does not confirm a reminder', () async {
     final original = await source('one', _raw);
     final result = await submit(original);
@@ -187,6 +303,134 @@ void main() {
     expect(replay.task['task_rev'], 1);
     expect(calls.where((call) => call.method == 'resolve'), hasLength(beforeResolve));
     expect(store.tasks(), hasLength(1));
+  });
+
+  test('the drawer keeps its next reminder beyond the recent task window', () async {
+    final now = DateTime.now().toUtc();
+    clock = {'utcMs': now.millisecondsSinceEpoch, 'zoneId': 'UTC', 'offsetSeconds': 0};
+    final due = DateTime.utc(now.year, now.month, now.day + 2, 9);
+    final date = due.toIso8601String().substring(0, 10);
+    final original = await source('drawer-reminder', '$date 09:00 UTC提醒我带钥匙。');
+    store.createReminderFromMessage(
+      messageId: original['id']! as String,
+      expectedSourceRev: original['source_rev']! as int,
+      itemNo: 0,
+      roomMode: 'light',
+      executorId: executor,
+      reminder: CompanionReminderSpec(
+        text: '带钥匙',
+        localDate: date,
+        localTime: '09:00',
+        zoneId: 'UTC',
+        offsetSeconds: 0,
+        epochMs: due.millisecondsSinceEpoch,
+      ),
+    );
+    owner = CompanionMemoryOwner(store, CompanionLocal.at(root));
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      paths,
+      (call) async => switch (call.method) {
+        'getApplicationSupportDirectory' => root.path,
+        _ => throw StateError('Unexpected path method ${call.method}'),
+      },
+    );
+    addTearDown(() => binding.defaultBinaryMessenger.setMockMethodCallHandler(paths, null));
+    final container = ProviderContainer(
+      overrides: [
+        companionPackNameProvider.overrideWith((ref) async => '测试伙伴'),
+        companionMemoryOwnerProvider('${root.path}/companion').overrideWith((ref) => owner!),
+      ],
+    );
+    addTearDown(container.dispose);
+    final subscription = container.listen(companionNextReminderProvider, (_, _) {});
+    addTearDown(subscription.close);
+    expect(await container.read(companionNextReminderProvider.future), due.millisecondsSinceEpoch);
+
+    for (var index = 0; index < 100; index++) {
+      clock = {...clock, 'utcMs': (clock['utcMs']! as int) + 1};
+      final message = await source('drawer-map-$index', '打开地图去青桥广场。');
+      store.createMapOpenFromMessage(
+        messageId: message['id']! as String,
+        expectedSourceRev: message['source_rev']! as int,
+        itemNo: 0,
+        roomMode: 'light',
+        executorId: executor,
+        map: const CompanionMapSpec(address: '青桥广场'),
+      );
+    }
+    owner!.changed();
+    await container.pump();
+    expect(await container.read(companionNextReminderProvider.future), due.millisecondsSinceEpoch);
+  });
+
+  test('D a wording amendment preserves the selected repeated-time occurrence', () async {
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call);
+      if (call.method != 'resolve') {
+        return switch (call.method) {
+          'clock' => clock,
+          'capabilities' => {'executorId': executor, 'exact': true, 'notifications': true},
+          'wake' => {'wakeCompleted': true},
+          _ => throw StateError('Unexpected platform method ${call.method}'),
+        };
+      }
+      final args = call.arguments! as Map;
+      final selected = args['selectedOffsetSeconds'] as int?;
+      final offsets = selected == null ? [-25200, -28800] : [selected];
+      return {
+        'kind': selected == null ? 'overlap' : 'unique',
+        'moments': [
+          for (final offset in offsets)
+            {
+              'epochMs':
+                  DateTime.parse('${args['localDate']}T${args['localTime']}Z').millisecondsSinceEpoch - offset * 1000,
+              'offsetSeconds': offset,
+            },
+        ],
+      };
+    });
+    const when = '2026-11-01 01:30 America/Los_Angeles';
+    final created = (await submit(await source('overlap-create', '$when提醒我带伞'))).task;
+    expect((created['wait_reason'], created['epoch_ms']), ('time_overlap', null));
+
+    final choice = await source('overlap-select', '$when提醒我带伞，第二次');
+    final selected = (await reminders.submit(
+      store: store,
+      source: choice,
+      part: (
+        itemNo: 0,
+        raw: choice['text']! as String,
+        command: (operation: 'amend', text: null, when: when, target: null),
+      ),
+      roomMode: 'light',
+      previous: created,
+      selectedOffsetSeconds: -28800,
+      isCurrent: () => true,
+    )).task;
+    expect(
+      (selected['epoch_ms'], selected['offset_seconds']),
+      (DateTime.utc(2026, 11, 1, 9, 30).millisecondsSinceEpoch, -28800),
+    );
+
+    // The editor resubmits the same civil time with new wording, but no offset.
+    final edit = await source('overlap-wording', '$when提醒我带钥匙');
+    final changed = (await reminders.submit(
+      store: store,
+      source: edit,
+      part: (
+        itemNo: 0,
+        raw: edit['text']! as String,
+        command: (operation: 'amend', text: '带钥匙', when: when, target: null),
+      ),
+      roomMode: 'light',
+      previous: selected,
+      isCurrent: () => true,
+    )).task;
+    expect(
+      (changed['reminder_text'], changed['epoch_ms'], changed['offset_seconds']),
+      ('带钥匙', selected['epoch_ms'], selected['offset_seconds']),
+    );
   });
 
   test('D unresolved amendment and integer cancellation wake the same existing task', () async {
@@ -299,7 +543,7 @@ void main() {
 
   // done: the native runner set the alarm anyway and keeps why it cannot ring
   // yet. waiting: an older build stopped before setting it; nothing claims it is.
-  for (final (state, line) in [('done', '设好了，可通知还关着，到点我叫不到你。去系统设置里打开通知就好。'), ('waiting', '好，提醒记下了，还没确认设好。')]) {
+  for (final (state, line) in [('done', '设好啦，但系统通知关着，到点叫不到你。去系统设置打开通知就行。'), ('waiting', '好，提醒记下了，还没确认设好。')]) {
     testWidgets('D a $state reminder with notifications off asks for them and reads again on return', (tester) async {
       final created = (await submit(await source('create', _raw))).task;
       if (state == 'done') registered(created);

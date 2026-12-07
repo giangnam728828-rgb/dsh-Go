@@ -10,6 +10,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:dsh_client/companion.dart' show MemorySelection;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 
 import 'companion_context.dart';
@@ -18,7 +19,13 @@ const companionLightEndpoint = 'https://api.deepseek.com/anthropic/v1/messages';
 
 /// The fast model of the official route (text and images); thinking off, so a
 /// line comes back as quickly as she would say it.
-const companionLightModel = 'deepseek-flash';
+/// The DeepSeek models she can talk with in light mode, cheapest first.
+const companionLightModels = ['deepseek-flash', 'deepseek-v4-pro'];
+
+/// Her light-mode model for every phone request (chat, screen, memory,
+/// notices, lookup): the person's choice in 伙伴小屋, set by
+/// `companionAgentProvider` from the app's settings.
+String companionLightModel = companionLightModels.first;
 
 /// One verbatim transcript line. Request-only context is assembled separately.
 class CompanionLine {
@@ -73,7 +80,7 @@ List<CompanionLine> companionLightContext(Iterable<CompanionLine> lines, {int wi
 
 enum CompanionLightFailure { noKey, badKey, busy, network, server }
 
-enum CompanionHostFailure { disconnected, modelUnavailable, unavailable, busy, requestFailed, deviceConflict, retryClosed, selectionChanged }
+enum CompanionHostFailure { disconnected, modelUnavailable, unavailable, busy, requestFailed, deviceConflict, retryClosed, selectionChanged, interrupted }
 
 // Host failures keep their route identity through the Agent's existing error
 // channel. In particular they never ask for a phone-only DeepSeek key.
@@ -136,6 +143,7 @@ class CompanionUsage {
     required this.terminal,
     required this.complete,
     required this.httpStatus,
+    this.initialProviderRejection,
   });
 
   /// A view for the existing token UI. The caller records the original Host
@@ -160,6 +168,10 @@ class CompanionUsage {
       terminal: receipt['terminal'] as String? ?? 'incomplete',
       complete: receipt['complete'] == true,
       httpStatus: count('http_status'),
+      initialProviderRejection: switch (receipt['initial_provider_rejection']) {
+        final String kind => kind,
+        _ => null,
+      },
     );
   }
 
@@ -181,6 +193,8 @@ class CompanionUsage {
   final String terminal;
   final bool complete;
   final int? httpStatus;
+  // Only a busy response before any frame other than a heartbeat.
+  final String? initialProviderRejection;
 
   /// An additive telemetry count of reported input components, not a complete
   /// billable input total. Unknown components remain null in the receipt.
@@ -225,6 +239,7 @@ class CompanionUsage {
     'terminal': terminal,
     'complete': complete,
     'http_status': httpStatus,
+    if (initialProviderRejection != null) 'initial_provider_rejection': initialProviderRejection,
   };
 }
 
@@ -389,6 +404,72 @@ Map<String, Object?> companionAgentRequestBody({
   if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.toJson()],
 };
 
+// Match the phone Host auxiliary frame budget. Count UTF-8 wire bytes before
+// the decoder or LineSplitter can retain an unterminated line.
+const _maxMessageEventBytes = 192 * 1024;
+
+const _messageEventTooLarge = CompanionLightError(CompanionLightFailure.server, 'Messages event exceeds 192 KiB');
+
+// Not an async* generator: cancelling one that waits for the next chunk only
+// returns once the provider sends more bytes, so an idle timeout or a reader
+// that stops would hang. The controller hands cancel, pause and resume to the
+// body directly. Frames already found in a chunk are delivered before the
+// overflow error, so a reader that stops at message_stop never sees it.
+Stream<List<int>> _boundedMessageBytes(Stream<List<int>> source, {int maxBytes = _maxMessageEventBytes}) {
+  var eventBytes = 0, commentBytes = 0;
+  var atLineStart = true, comment = false, afterCR = false, afterFieldCR = false;
+  late final StreamSubscription<List<int>> upstream;
+  final controller = StreamController<List<int>>(sync: true);
+  void read(List<int> chunk) {
+    var start = 0;
+    for (var i = 0; i < chunk.length; i++) {
+      final byte = chunk[i];
+      if (afterCR && byte == 10) {
+        afterCR = false;
+        if (!afterFieldCR) continue;
+        // The LF completes the preceding field's CRLF, even in another chunk.
+      } else {
+        afterCR = byte == 13;
+        if (afterCR || byte == 10) {
+          final field = !atLineStart && !comment;
+          afterFieldCR = afterCR && field;
+          if (!field) {
+            if (atLineStart) eventBytes = 0;
+            controller.add(chunk.sublist(start, i + 1));
+            start = i + 1;
+          }
+          atLineStart = true;
+          if (!field) continue;
+        } else if (atLineStart) {
+          comment = byte == 0x3a; // SSE comment prefix ':'.
+          commentBytes = 0;
+          atLineStart = false;
+        }
+      }
+      if ((comment ? ++commentBytes : ++eventBytes) > maxBytes) {
+        controller.addError(_messageEventTooLarge);
+        unawaited(upstream.cancel());
+        unawaited(controller.close());
+        return;
+      }
+    }
+    if (start < chunk.length) controller.add(start == 0 ? chunk : chunk.sublist(start));
+  }
+
+  controller
+    ..onListen = () {
+      upstream = source.listen(read, onError: controller.addError, onDone: controller.close);
+    }
+    ..onPause = (() => upstream.pause())
+    ..onResume = (() => upstream.resume())
+    ..onCancel = (() => upstream.cancel());
+  return controller.stream;
+}
+
+@visibleForTesting
+Stream<List<int>> companionMessageBytesForTest(Stream<List<int>> source, {int maxBytes = _maxMessageEventBytes}) =>
+    _boundedMessageBytes(source, maxBytes: maxBytes);
+
 Stream<String> _streamCompanionMessage({
   required http.Client client,
   required String apiKey,
@@ -402,6 +483,7 @@ Stream<String> _streamCompanionMessage({
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
 }) async* {
+  final model = companionLightModel;
   final request = http.Request('POST', Uri.parse(companionLightEndpoint))
     ..headers.addAll({
       'content-type': 'application/json',
@@ -417,7 +499,8 @@ Stream<String> _streamCompanionMessage({
   String? stopReason;
   int? httpStatus;
   var terminal = 'cancelled';
-  var complete = false;
+  var complete = false, onlyHeartbeats = true;
+  String? initialProviderRejection;
   // A failed local receipt reservation must prevent the request from leaving.
   onSent?.call();
   try {
@@ -434,40 +517,54 @@ Stream<String> _streamCompanionMessage({
       };
       throw CompanionLightError(failure, '${response.statusCode} ${await _note(response.stream)}');
     }
-    final events = response.stream
+    final events = _boundedMessageBytes(response.stream)
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         // A reply that stops arriving is a failed one, not a slow one.
         .timeout(const Duration(seconds: 45));
+    final dataLines = <String>[];
     await for (final line in events) {
-      if (!line.startsWith('data:')) continue;
-      final data = line.substring(5).trim();
-      if (data.isEmpty || data == '[DONE]') continue;
-      final Object? event;
+      if (line.isNotEmpty) {
+        if (line == 'data') {
+          dataLines.add('');
+        } else if (line.startsWith('data:')) {
+          dataLines.add(line.substring(line.startsWith('data: ') ? 6 : 5));
+        }
+        continue;
+      }
+      // An SSE event ends at a blank line. EOF alone cannot confirm a
+      // trailing message_stop, and a JSON value may span several data fields.
+      if (dataLines.isEmpty) continue;
+      final data = dataLines.join('\n');
+      dataLines.clear();
+      Object? event;
       try {
         event = jsonDecode(data);
       } on FormatException {
+        // Non-JSON data, including [DONE], cannot establish an early rejection.
+      }
+      if (event is! Map) {
+        onlyHeartbeats = false;
         continue;
       }
-      if (event is! Map) continue;
       // An error event, or a bare {"error": …} (the API's own timeout answer has no type).
       if (event['type'] == 'error' || (event['type'] == null && event['error'] != null)) {
         terminal = 'provider_error';
         final error = event['error'];
         final kind = error is Map ? error['type'] : null;
+        final busy = kind == 'overloaded_error' || kind == 'rate_limit_error';
+        if (busy && onlyHeartbeats) initialProviderRejection = kind as String;
         throw CompanionLightError(
-          kind == 'overloaded_error' || kind == 'rate_limit_error'
-              ? CompanionLightFailure.busy
-              : CompanionLightFailure.server,
+          busy ? CompanionLightFailure.busy : CompanionLightFailure.server,
           error is Map ? '${error['message']}' : '$error',
         );
       }
+      if (event['type'] != 'ping') onlyHeartbeats = false;
       if (event['type'] != 'message_stop') collector?.add(event);
       switch (event['type']) {
         case 'content_block_start':
           final block = event['content_block'];
-          if (collector != null &&
-              block is Map &&
+          if (block is Map &&
               block['type'] == 'text' &&
               block['text'] is String &&
               (block['text'] as String).isNotEmpty) {
@@ -512,7 +609,8 @@ Stream<String> _streamCompanionMessage({
     // The connection ended before message_stop: the reply is incomplete, not done.
     terminal = 'incomplete';
     throw const CompanionLightError(CompanionLightFailure.network, 'ended before message_stop');
-  } on CompanionLightError {
+  } on CompanionLightError catch (error) {
+    if (identical(error, _messageEventTooLarge)) terminal = 'provider_error';
     rethrow;
   } on Object catch (error) {
     terminal = 'network_error';
@@ -527,7 +625,7 @@ Stream<String> _streamCompanionMessage({
     // initial values, take maxima, or fill absent final fields from the start.
     final usage = CompanionUsage(
       provider: 'deepseek',
-      model: companionLightModel,
+      model: model,
       startUsage: startUsage,
       finalUsage: finalUsage,
       startEvent: startUsage == null ? null : 'message_start',
@@ -541,6 +639,7 @@ Stream<String> _streamCompanionMessage({
       terminal: terminal,
       complete: complete,
       httpStatus: httpStatus,
+      initialProviderRejection: initialProviderRejection,
     );
     onUsage?.call(usage);
     onUsageSettled?.call(usage.telemetry, partial: !complete);
