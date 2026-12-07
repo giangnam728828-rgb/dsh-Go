@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../secrets/secure_storage.dart';
 import '../../state/android_features.dart';
 import '../../state/credential_recovery.dart';
+import '../common/app_dialog.dart';
 import '../common/brief_notice.dart';
 import '../theme/theme.dart';
 
@@ -13,7 +15,7 @@ import '../theme/theme.dart';
 Future<void> confirmCredentialRecovery(BuildContext context, WidgetRef ref) async {
   final l10n = context.l10n;
   final recovery = ref.read(credentialRecoveryProvider);
-  final ok = await showDialog<bool>(
+  final ok = await showAppDialog<bool>(
     context: context,
     builder: (dialog) => AlertDialog(
       title: Text(l10n.harmonyCredentialsUnreadable),
@@ -32,6 +34,7 @@ Future<void> confirmCredentialRecovery(BuildContext context, WidgetRef ref) asyn
     ),
   );
   if (ok != true || !context.mounted) return;
+  Feel.thud();
   final messenger = ScaffoldMessenger.maybeOf(context);
   try {
     await recovery.recover();

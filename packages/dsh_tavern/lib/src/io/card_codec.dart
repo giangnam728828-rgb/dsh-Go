@@ -698,7 +698,9 @@ List<_PngChunk> _pngChunks(Uint8List bytes) {
     if (end > bytes.length) throw const FormatException('PNG 数据块不完整。');
     final type = ascii.decode(bytes.sublist(offset + 4, offset + 8));
     final storedCrc = data.getUint32(end - 4);
-    if (_crc32(bytes, offset + 4, end - 4) != storedCrc) throw const FormatException('PNG CRC 校验失败。');
+    if (getCrc32(Uint8List.sublistView(bytes, offset + 4, end - 4)) != storedCrc) {
+      throw const FormatException('PNG CRC 校验失败。');
+    }
     if (result.isEmpty && (type != 'IHDR' || size != 13)) throw const FormatException('PNG 缺少 IHDR。');
     result.add(
       _PngChunk(type, Uint8List.sublistView(bytes, offset + 8, end - 4), Uint8List.sublistView(bytes, offset, end)),
@@ -716,25 +718,18 @@ List<_PngChunk> _pngChunks(Uint8List bytes) {
   return result;
 }
 
-Uint8List _textChunk(String keyword, String text) {
-  final content = [...latin1.encode(keyword), 0, ...latin1.encode(text)];
-  final bytes = Uint8List(content.length + 12);
-  final data = ByteData.sublistView(bytes)..setUint32(0, content.length);
-  bytes.setRange(4, 8, ascii.encode('tEXt'));
-  bytes.setRange(8, 8 + content.length, content);
-  data.setUint32(bytes.length - 4, _crc32(bytes, 4, bytes.length - 4));
+Uint8List _textChunk(String keyword, String base64Text) {
+  // Both the fixed card keyword and the base64 payload are ASCII. Leave the
+  // zero separator in place and write directly into the finished PNG chunk.
+  final textStart = 8 + keyword.length + 1;
+  final crcStart = textStart + base64Text.length;
+  final bytes = Uint8List(crcStart + 4);
+  final data = ByteData.sublistView(bytes)..setUint32(0, crcStart - 8);
+  bytes.setRange(4, 8, 'tEXt'.codeUnits);
+  bytes.setRange(8, textStart - 1, keyword.codeUnits);
+  bytes.setRange(textStart, crcStart, base64Text.codeUnits);
+  data.setUint32(crcStart, getCrc32(Uint8List.sublistView(bytes, 4, crcStart)));
   return bytes;
-}
-
-int _crc32(List<int> bytes, int start, int end) {
-  var crc = 0xffffffff;
-  for (var i = start; i < end; i++) {
-    crc ^= bytes[i];
-    for (var bit = 0; bit < 8; bit++) {
-      crc = (crc >>> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) & 0xffffffff;
 }
 
 Uint8List _blankPng() => Uint8List.fromList(image.encodePng(image.Image(width: 1, height: 1, numChannels: 4)));

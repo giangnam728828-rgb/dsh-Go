@@ -39,6 +39,7 @@ import '../../state/attachments.dart';
 import '../../state/compose_inbox.dart';
 import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
+import '../../state/phone_skill_draft_target.dart';
 import '../../state/sessions_state.dart';
 import '../common/discard_guard.dart';
 import '../companion/companion_page.dart';
@@ -61,6 +62,8 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   StreamSubscription<IncomingShare>? _shares;
   StreamSubscription<LauncherEntry>? _entries;
   VoidCallback? _offFiles;
+  int _entryGeneration = 0;
+  int _lastDraftEntry = 0;
 
   @override
   void initState() {
@@ -144,10 +147,18 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   }
 
   Future<void> _onEntry(LauncherEntry entry) async {
+    final generation = ++_entryGeneration;
+    var selection = entry is OpenChatEntry && entry.draftId != null
+        ? ref.read(currentSessionProvider.notifier).selectionRevision
+        : null;
+    if (selection != null) _lastDraftEntry = generation;
+    bool current() => mounted && generation >= _lastDraftEntry &&
+        (selection == null ||
+            (generation == _entryGeneration && ref.read(currentSessionProvider.notifier).selectionRevision == selection));
     if (entry is OpenChatEntry) {
       // A cold start may still be reading her saved sessions.
       await ref.read(companionSessionsProvider.notifier).ready;
-      if (!mounted) return;
+      if (!current()) return;
       entry = entry.forCompanion(ref.read(companionSessionFilterProvider), active: ref.read(activeHostProvider));
     }
     switch (entry) {
@@ -168,18 +179,35 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         );
         await _untilResumed();
         if (mounted) await _compose(request);
-      case OpenChatEntry(:final host, :final sessionId):
-        if (!await _showChat() || !mounted) return;
-        final hosts = ref.read(hostsProvider);
-        if (host.kind == HostKind.ssh && hosts.loaded && hosts.sshById(host.id) == null) {
-          // Its host was removed since the shortcut was made.
-          ref.read(composeInboxProvider.notifier).push(ComposeRequest(problems: [appL10n.shellChatGone]));
-          return;
+      case OpenChatEntry(:final host, :final sessionId, :final draftId):
+        if (!await _showChat(current: current) || !current()) return;
+        if (host.kind == HostKind.ssh) {
+          final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
+          await ref.read(hostsProvider.notifier).ready;
+          if (!mounted || generation != _entryGeneration) return;
+          if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
+          final hosts = ref.read(hostsProvider);
+          if (hosts.sshById(host.id) == null) {
+            final problem = hosts.loaded ? appL10n.shellChatGone : appL10n.commonFailedTryAgain;
+            ref.read(composeInboxProvider.notifier).push(ComposeRequest(problems: [problem]));
+            return;
+          }
         }
         // Always select the host: it also stops a pending restore of the last
         // one from switching away on a cold start (as notification taps do).
+        if (draftId != null && !ref.read(activeHostProvider).isLocal && ref.read(currentSessionProvider) != null) {
+          final previousHost = ref.read(activeHostProvider);
+          final session = ref.read(currentSessionProvider.notifier)..select(null);
+          selection = session.selectionRevision;
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted) return;
+          if (!current() || ModalRoute.isCurrentOf(context) == false || ref.read(activeHostProvider) != previousHost) return;
+        }
         ref.read(activeHostProvider.notifier).select(host);
         ref.read(currentSessionProvider.notifier).select(sessionId);
+        if (draftId != null || ref.exists(phoneSkillDraftTargetProvider)) {
+          ref.read(phoneSkillDraftTargetProvider.notifier).open(sessionId, draftId);
+        }
       case OpenCompanionTaskEntry(:final taskId, :final taskRev):
         await _untilResumed();
         if (mounted) {
@@ -237,8 +265,8 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   /// Back to the chat: pages and sheets above it closed (unsaved edits only
   /// with the person's say-so), the drawer pushed away. False when they chose
   /// to stay.
-  Future<bool> _showChat() async {
-    if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) {
+  Future<bool> _showChat({bool Function()? current}) async {
+    if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted || current?.call() == false) {
       return false;
     }
     widget.onReveal?.call(false);

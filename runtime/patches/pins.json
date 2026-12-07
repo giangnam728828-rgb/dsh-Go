@@ -112,6 +112,14 @@
         }
       }
     },
+    "companion-initial-provider-rejection.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js": {
+          "after": "617b099af94acb3ce27943b5a63dfd6f8c65281d08f320910b0d74df325b8a2f",
+          "before": "4bb17cac3768f19be0f9ea303cfdfb0ce78424003a12ab5a3179ee41b4aa0feb"
+        }
+      }
+    },
     "companion-lookup-answer-window.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js": {
@@ -168,6 +176,38 @@
         }
       }
     },
+    "companion-screen-detail.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
+          "after": "7e5af3442ff7531abaa53f34977862b83dd13e8bdf961b704630b6fa3625f302",
+          "before": "fd2b3b3da70e731cd074a21b24f723c00a4b769a7e4691c988eee8cf47ad31f2"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js": {
+          "after": "089b576221c30c75b60c8f895797ddcaaa743cc0a57c0a0215ddace0804b4f10",
+          "before": "a00e2c7307843e3298ae6007267c2fc9baa7d93b58cb68da376fda8561666ed1"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js": {
+          "after": "5aa40f4fe9d712ce150cd1c3196425eea3d3d995ca2f11c212925c109f29ed86",
+          "before": "078c52047e58058c4addbe0aa18f02b9e61fab3829d3a531ea75993052c3d0c8"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/types.d.ts": {
+          "after": "f27b8e98196499ea9a673520146a2148dd02c0d9832b5562e153c69d057dda0f",
+          "before": "b77a223984b2aae82f52d4d45f1e2b9236ce184ec86b139d8a6d036eb101ab85"
+        }
+      }
+    },
+    "companion-screen-empty-piai.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+          "after": "2a5fba56b560024b812890fb3290e975f58b3b91adeea06554565cb513f2e792",
+          "before": "b7e849023dcc8a6c278e5de11fcc18cdfc570d4d1f0585eb3aa4c25c27772fd9"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
+          "after": "7d4529944f162f9b827a816f0a998f2a2df04158c98e6f0f98628b54fdc57c48",
+          "before": "ace2054cd46ed48685302943df1296fe7aa495762d6c4c050cf7ec0311c7ada8"
+        }
+      }
+    },
     "companion-screen-image.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js": {
@@ -177,6 +217,46 @@
         "node_modules/@deepseek-ai/dsh-llm/lib/index.js": {
           "after": "86704e2345ee881d7a3aab97243910ab03f3d0fc621699fdb36399975e6a3c44",
           "before": "1531441767d72f938a63be7358efdb54f65e617c5a4b6ab514ff0fa74a14abd4"
+        }
+      }
+    },
+    "companion-screen-line-checkpoint.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
+          "after": "902453b7bff35828d93d06ff6869a8f195abf047ff60963d2e31350b337ffd96",
+          "before": "7e5af3442ff7531abaa53f34977862b83dd13e8bdf961b704630b6fa3625f302"
+        }
+      }
+    },
+    "companion-screen-lines-rpc.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js": {
+          "after": "b7ea5ddf85cb9d1a9477365a635d206cf0e0f3608c016a3f4733c1fac793886f",
+          "before": "5e14c333b6e401448f17205b5afc4abfcd52b8ed706ff9253a43215a061c73cd"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js": {
+          "after": "6e4f399efea98716b63d04fee0ec92ecd9270f31a649623c1a6d655845d91349",
+          "before": "f379a3a521f34078b9e540025ceeb4ab8727ef0116e8f36f6f031e6d47478aed"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js": {
+          "after": "cd5ab2d3b4f31485eb86d42ab6316bc9d2811bb8198f661870c99074b431b753",
+          "before": "ab88a2d3522b4f0d86af040c1673402efa0d66569bc6b296bac4e3281339bbcd"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/commands.d.ts": {
+          "after": "0df09098710e2f0ce1993e898a5be1e8a46091d39c0c5df84d518bfb8d88a6ae",
+          "before": "7eb1d8d264a8ac0b53f750defa86825d0f2f36b0a6dd3628e37f2865a0dba6a5"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/types.d.ts": {
+          "after": "bde4071075ef70e78c00a61474b4fee467dd13decac87844d95518930d2f11d3",
+          "before": "e9f0491ddbaa4e945f987dae2da3ff3bc42d126916fb4df2a965e0f05d678c78"
+        }
+      }
+    },
+    "companion-screen-lines.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
+          "after": "fd2b3b3da70e731cd074a21b24f723c00a4b769a7e4691c988eee8cf47ad31f2",
+          "before": "3f24d26d55bfd18bb091b6b1c5bd7a702261d06f25d6ce67d3d5ea67b2df753d"
         }
       }
     },
@@ -539,15 +619,15 @@
     "ohos-attachment-diagnostic.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
-          "after": "e8a5b9f5d4187b4bd18f14f73180a0438731aa79ebc1369b682c3e4fc6849912",
-          "before": "e344108b2a9061faffb23bbcd5c342525f8f98e91fb1806cc1258224a58b53c4"
+          "after": "06fc6eddbfa6040d7fc337364403f8204e35e43f7727ca4f4b72b95ddc791a19",
+          "before": "e01b8f795b3ae61288602a2237dd79f9dbb8f344fd5b77b85df342b1b15af5fe"
         }
       }
     },
     "ohos-attachment-publication.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js": {
-          "after": "80933656125dec9d255a4b6a71514736bfc4f80b6cca67d2bfd09d062db3690b",
+          "after": "9d73b140b01af528917e9a26dd31efe45b3430aecf90c788cd4cf004efda9f48",
           "before": "3c17ef1ee80f8e1c9dc9229df4dd680e63387af750a4d26c3d9d056841e2911d"
         }
       }
@@ -583,8 +663,8 @@
     "ohos-image-codec.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js": {
-          "after": "fe0d80a1badf6b1faf26f6a2cf908b011c02ca5a3247ab081aabab3b8511a60a",
-          "before": "dd15efce9b5bbd0d896728f22bb3e9dd4643176555174f5bfcb39adfc75074df"
+          "after": "c1209dfb43e46978998687734c04698b9024399f323b27387dc4bfb2d49b64f8",
+          "before": "a1216fef1e3d12adc469b1f02273796a6683756af8292ba9f04a5bc8d50e360d"
         }
       }
     },
@@ -687,8 +767,8 @@
     "ohos-piai-text-preabort.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
-          "after": "680d66cabd6c6b26cc45f461b6e8fc483cb8b27273813f70f3b9198a0b151987",
-          "before": "e8a5b9f5d4187b4bd18f14f73180a0438731aa79ebc1369b682c3e4fc6849912"
+          "after": "68afde4b2882ff94c028d124f3958493fa61ef56f7bf3854a7f037a0ded4a7c9",
+          "before": "06fc6eddbfa6040d7fc337364403f8204e35e43f7727ca4f4b72b95ddc791a19"
         }
       }
     },
@@ -743,20 +823,20 @@
     "ohos-provider-body-timeout.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
-          "after": "c117c1627bd2b08af6d071b3ae1d236c76d17852824b3ea1c7d94d855d65eaa0",
-          "before": "74585638619cfec03393d04da4f3f7211d5009bef24daaf7f771309e19ec6592"
+          "after": "d922719f670a4ffaa6ad9f9f7828d5335c0b7000f3dbbc204f7083631406f015",
+          "before": "2459aefc98f686b2f6692842a5b85d2071abcae165f6f6e09d0affc552d329a3"
         }
       }
     },
     "ohos-provider-stream-body-timeout.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
-          "after": "276c5ebde22e17f298a68e4a15e6153f44eb9a5cf1877abef3c74d07488cfee2",
-          "before": "26430731ff87ce6cd3b7fa038784dbbffd7fcab072bdf70e4ef9132c2af6764b"
+          "after": "cc7bbd4a94a314687ee172a8d424bac16eb92e89e06f5f7be50e2dcb583e02e0",
+          "before": "ffe9953149a40fb2d41fdf5b8522cbb649e44fa2af03e278eaa0a8b19284b60e"
         },
         "node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js": {
-          "after": "d169e03e6f98dbb461d029ec4dd92e18e4e8306a0856e84733559bd61fbf180b",
-          "before": "904b218cb90ab1d2a3ba98ef1f2791660484e8444d358601d33156949b121b2b"
+          "after": "b5b5686b6dde6101eb634c97cd60c3401820b306632c95c4ea1f559a78506e95",
+          "before": "0492c0e472561892fbda2b01b87a5b3468d203b8a8856378fb9d25ee8d37b37b"
         }
       }
     },
@@ -864,11 +944,119 @@
         }
       }
     },
+    "phone-model-minimum-reasoning.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-api-remotes/lib/client.js": {
+          "after": "d7a542cfb134cc4c11dedbbe70a4048d40e3a0bf6028c06dfabae0e1728a3ade",
+          "before": "5545b645c42e7b7387f7153552317cc94e323133d9857e17edf4fba3efa3a411"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js": {
+          "after": "e809bd1cbc338ad89d9c9be98b87d565d5028ebd4f4c308b91b224743a283128",
+          "before": "b7ea5ddf85cb9d1a9477365a635d206cf0e0f3608c016a3f4733c1fac793886f"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js": {
+          "after": "a00e2c7307843e3298ae6007267c2fc9baa7d93b58cb68da376fda8561666ed1",
+          "before": "6e4f399efea98716b63d04fee0ec92ecd9270f31a649623c1a6d655845d91349"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js": {
+          "after": "078c52047e58058c4addbe0aa18f02b9e61fab3829d3a531ea75993052c3d0c8",
+          "before": "cd5ab2d3b4f31485eb86d42ab6316bc9d2811bb8198f661870c99074b431b753"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/catalog.js": {
+          "after": "85f43f76919d175a57ae587d7905f4f256c54d1453d04013b1678fb4a23a3b75",
+          "before": "31ea786bccb28db17b27cb76fc78ff08b9c83cb0093e77733ee9c97d2140fbb4"
+        },
+        "node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/types.d.ts": {
+          "after": "b77a223984b2aae82f52d4d45f1e2b9236ce184ec86b139d8a6d036eb101ab85",
+          "before": "bde4071075ef70e78c00a61474b4fee467dd13decac87844d95518930d2f11d3"
+        },
+        "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+          "after": "b7e849023dcc8a6c278e5de11fcc18cdfc570d4d1f0585eb3aa4c25c27772fd9",
+          "before": "e344108b2a9061faffb23bbcd5c342525f8f98e91fb1806cc1258224a58b53c4"
+        },
+        "node_modules/@deepseek-ai/dsh-llm/lib/types/types.d.ts": {
+          "after": "fb01d3c8005d4e06afa51b129ffae63ec66654406fb075aac584fa32ec52c2e6",
+          "before": "29ea5d2268eee5da763bd324be45b661bd5bb0b41b78d76a44b902a231ce9510"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
+          "after": "ace2054cd46ed48685302943df1296fe7aa495762d6c4c050cf7ec0311c7ada8",
+          "before": "26430731ff87ce6cd3b7fa038784dbbffd7fcab072bdf70e4ef9132c2af6764b"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.lazy.d.ts": {
+          "after": "8eb516db248ee83c7f7d5fd6557978f8000029b8bf75c34a9a266f6c037e713e",
+          "before": "c4579e7d50f278128e5a2b2392bf9c7288d03cfac0c0569b5f1f7c0e1278228b"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.lazy.js": {
+          "after": "6c387cad57d37b3445ff3f574696e333727711515ee54909e5ad6aa75ae4b5e6",
+          "before": "8915ff69b112469fa7bf48f59eeae87bb3d82ce49d3fbddbb2acb1da9675cb39"
+        }
+      }
+    },
+    "phone-task-call-run-id.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-session-log-deepseek/lib/index.js": {
+          "after": "00a8ba4d3adbca551256b699f174abf001ef3f1810cde771e7c8532e68e7995b",
+          "before": "a4b5cc74b9bd9705e107ab4c8eb2395a5c580507e2b5fbd8eff09377f41ca0cf"
+        },
+        "node_modules/@deepseek-ai/dsh-session-log-deepseek/lib/types/index.js": {
+          "after": "5c6e5f9c43d897ef63cf1e495a9c73d287861e51a4f82d3d7d06bded56bf9072",
+          "before": "4a046a87e4683e927ea05fe1cf3e2ed443af649a5372962df433e1e4aaee33eb"
+        },
+        "node_modules/@deepseek-ai/dsh-session/lib/types/types.d.ts": {
+          "after": "745082da3a10c0c52b17c8f6442c7edda90b8820ae28d3b1a1a10d275aa0b0bd",
+          "before": "601a825a04b6121918b0d109961309652da5019a3ddcdcc811430ae671b364a3"
+        },
+        "node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js": {
+          "after": "9de568c80e1475cb77bb3cb44b117b540e5b8d99966031d6d98e11692e6ff9aa",
+          "before": "ffc614ba600aaf9f3c2a4497dff441c8e8c228c22212741b9de43a0958b0b907"
+        },
+        "node_modules/@deepseek-ai/dsh-tools/lib/types/batch.js": {
+          "after": "2cc768ad7e841eb96806b1b0ef144a2fdd73d11e869a58948908aa1909ccf0c9",
+          "before": "dc556cd5a3cbd9cdc48b1e9d161baefc29ca5990609d590171c90e2792058fd7"
+        }
+      }
+    },
+    "phone-task-dispatch-seq.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js": {
+          "after": "8dbba90e0272a8e77c3debcceb7bae266a380be60f129ebc5d98b2c0ed59beba",
+          "before": "9de568c80e1475cb77bb3cb44b117b540e5b8d99966031d6d98e11692e6ff9aa"
+        },
+        "node_modules/@deepseek-ai/dsh-tools/lib/types/batch.js": {
+          "after": "68c210fbbe6c2aacad6c6afca05543df4a43908fe93fd444bbd1c995ade3947d",
+          "before": "2cc768ad7e841eb96806b1b0ef144a2fdd73d11e869a58948908aa1909ccf0c9"
+        },
+        "node_modules/@deepseek-ai/dsh-tools/lib/types/contracts.d.ts": {
+          "after": "33d856934b59fe10cc4b83af0b04b8cb36b689c1fcf60dfd2fa2ac66deb923aa",
+          "before": "1ffde725339118581cb60ae10e67fdc423a51ff14a545661e6a56124418ec5f8"
+        }
+      }
+    },
+    "piai-anthropic-initial-rejection.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+          "after": "e01b8f795b3ae61288602a2237dd79f9dbb8f344fd5b77b85df342b1b15af5fe",
+          "before": "2a5fba56b560024b812890fb3290e975f58b3b91adeea06554565cb513f2e792"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
+          "after": "ffe9953149a40fb2d41fdf5b8522cbb649e44fa2af03e278eaa0a8b19284b60e",
+          "before": "fc7856f67ff3e19710be03d4e09892cfa536ac306702a9a3537f55f1a4cb2c6a"
+        }
+      }
+    },
     "piai-anthropic-opus55-thinking.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
           "after": "26430731ff87ce6cd3b7fa038784dbbffd7fcab072bdf70e4ef9132c2af6764b",
           "before": "992daf485e2d479ac1df3886019946d0bf512ef6517ec730ce4c7315f9472ecc"
+        }
+      }
+    },
+    "piai-anthropic-split-crlf.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
+          "after": "fc7856f67ff3e19710be03d4e09892cfa536ac306702a9a3537f55f1a4cb2c6a",
+          "before": "7d4529944f162f9b827a816f0a998f2a2df04158c98e6f0f98628b54fdc57c48"
         }
       }
     },
@@ -883,7 +1071,7 @@
     "piai-dashscope-system-role.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
-          "after": "74585638619cfec03393d04da4f3f7211d5009bef24daaf7f771309e19ec6592",
+          "after": "1a65c936cdca3109677e100f9907fbb0a93b0337cbf9a60d525417e2bc736214",
           "before": "0f90990333c18d9470b3bb02148159cbcbe754e0e7238cba577da0c012d7ba8f"
         }
       }
@@ -904,6 +1092,14 @@
         }
       }
     },
+    "piai-google-tool-signature.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
+          "after": "a3e7c0f5ac845fb776d765c0884f5c49184a77f5d9895acdf1608f41a02ad26f",
+          "before": "1a65c936cdca3109677e100f9907fbb0a93b0337cbf9a60d525417e2bc736214"
+        }
+      }
+    },
     "piai-mistral-openai-store.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
@@ -917,6 +1113,38 @@
         "node_modules/@earendil-works/pi-ai/dist/utils/overflow.js": {
           "after": "9607498e3da8815d4f52ae1193d4f1d70cb2708930233903f2b4db3c7088e0e4",
           "before": "bc0b743fdbf33fe3dd2bb69b1838166ac0b6957f74051213fcaf336c11d041a3"
+        }
+      }
+    },
+    "piai-partial-openai-usage.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
+          "after": "2459aefc98f686b2f6692842a5b85d2071abcae165f6f6e09d0affc552d329a3",
+          "before": "a3e7c0f5ac845fb776d765c0884f5c49184a77f5d9895acdf1608f41a02ad26f"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js": {
+          "after": "aa9c0a9060ce517fac28fb40c40d86eb7c9171427b1fdbad91464a2cba273cae",
+          "before": "e331c9b4af384fe790e3637e0d5c9d1cbddb593781d07905925f6477cce8ac11"
+        }
+      }
+    },
+    "piai-responses-completed-disconnect.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js": {
+          "after": "857057d2c2b327e0441145b111330dda5ad642fe98a1841337559c68701c5c69",
+          "before": "aa9c0a9060ce517fac28fb40c40d86eb7c9171427b1fdbad91464a2cba273cae"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js": {
+          "after": "0492c0e472561892fbda2b01b87a5b3468d203b8a8856378fb9d25ee8d37b37b",
+          "before": "904b218cb90ab1d2a3ba98ef1f2791660484e8444d358601d33156949b121b2b"
+        }
+      }
+    },
+    "piai-responses-final-text.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js": {
+          "after": "e331c9b4af384fe790e3637e0d5c9d1cbddb593781d07905925f6477cce8ac11",
+          "before": "00796997da00cd4cb77ae8c1c4bb92a3d4a4a4dd5bea18524de7173e4f877e4c"
         }
       }
     },
@@ -2053,8 +2281,8 @@
     "zzzzzzzz-ohos-atomic-publication.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js": {
-          "after": "3f08d6bb69885e33024923fb66fc13213e94783e2dd9c13299be7e1a27e30d41",
-          "before": "80933656125dec9d255a4b6a71514736bfc4f80b6cca67d2bfd09d062db3690b"
+          "after": "07a6d16e52ab84ac386726c9b735ddea85df24093c9b26f788ad571239f9f058",
+          "before": "9d73b140b01af528917e9a26dd31efe45b3430aecf90c788cd4cf004efda9f48"
         },
         "node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js": {
           "after": "076c80e36815d10434e1aacd05511d6cd5efc81c6b2cc14418151ea52ecd7087",
@@ -2413,8 +2641,8 @@
     "zzzzzzzzzzzz-ohos-composition.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js": {
-          "after": "dd15efce9b5bbd0d896728f22bb3e9dd4643176555174f5bfcb39adfc75074df",
-          "before": "3f08d6bb69885e33024923fb66fc13213e94783e2dd9c13299be7e1a27e30d41"
+          "after": "a1216fef1e3d12adc469b1f02273796a6683756af8292ba9f04a5bc8d50e360d",
+          "before": "07a6d16e52ab84ac386726c9b735ddea85df24093c9b26f788ad571239f9f058"
         },
         "node_modules/@deepseek-ai/dsh-experimental-speech-to-text-sensevoice/lib/index.js": {
           "after": "cc5bc09cf6a034694788b04980c4f9fe2c3ceaf532d7d7179ded47fe417f496e",
@@ -2457,8 +2685,8 @@
     "zzzzzzzzzzzzz-ohos-lifecycle.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
-          "after": "fe2442220d2a2041a5fb8a742ba3e2ef9d36002e8d0e89c9bbdb19f849b565ca",
-          "before": "3f24d26d55bfd18bb091b6b1c5bd7a702261d06f25d6ce67d3d5ea67b2df753d"
+          "after": "55b913975aaab02b2138987dad7a86349635f3bbf9f5d852bbbf5a3b7ab75e91",
+          "before": "902453b7bff35828d93d06ff6869a8f195abf047ff60963d2e31350b337ffd96"
         },
         "node_modules/@deepseek-ai/dsh-http-proxy/lib/index.js": {
           "after": "61254bcefd6a84084c021ca83b69834790347d56ee8f154554cb86b74869ba4d",
@@ -2477,8 +2705,8 @@
           "before": "0ddd2b2fe82241455fefbf7ab61d6305d5553997433277de9e22a1b08b60595e"
         },
         "node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js": {
-          "after": "541f5c565369f4a7cf9e6df8bfc380341e0727e4dde8ddf5333d6caf2719d830",
-          "before": "ffc614ba600aaf9f3c2a4497dff441c8e8c228c22212741b9de43a0958b0b907"
+          "after": "2f070a0b9849d1ebf6bb40e3fd44963a46941e176a00e4c82a72653b397a0c78",
+          "before": "8dbba90e0272a8e77c3debcceb7bae266a380be60f129ebc5d98b2c0ed59beba"
         }
       }
     },
@@ -2988,6 +3216,7 @@
       "piai-anthropic-opus55-thinking.diff",
       "piai-google-openai-store.diff",
       "piai-mistral-openai-store.diff",
+      "piai-responses-final-text.diff",
       "plugin-manager-active-run-guard.diff",
       "plugin-manager-cancel-tree-confirmation.diff",
       "preset-legacy-delegation.diff",
@@ -3179,6 +3408,7 @@
       "piai-bedrock-usage-evidence.diff",
       "empty-tool-name-replay.diff",
       "piai-dashscope-system-role.diff",
+      "piai-google-tool-signature.diff",
       "companion-phone-memory-request.diff",
       "companion-auxiliary-single-request.diff",
       "companion-chat-usage-receipts.diff",
@@ -3193,237 +3423,7 @@
       "companion-read-file-capacity.diff",
       "companion-compare-output-window.diff",
       "companion-screen-image.diff",
-      "companion-screen-piai-image.diff",
-      "companion-agent-model-call.diff",
-      "office-parent-font-import.diff",
-      "companion-receipt-file-bytes.diff",
-      "web-table-pipes.diff",
-      "ohos-web-converter-lazy.diff",
-      "office-converter-lazy.diff",
-      "office-data-buffer-scope.diff",
-      "input-recovery.diff",
-      "ohos-client-hmr-idle.diff",
-      "ohos-skill-root-events.diff",
-      "ohos-piai-empty-models.diff",
-      "projection-current-state.diff",
-      "brotli-packed-dictionary.diff"
-    ],
-    "ohos": [
-      "cordis-effect-dispose-completion.diff",
-      "cordis-effect-setup-retention.diff",
-      "cordis-inspect-catalog-on-query.diff",
-      "cordis-reflect-empty-notify.diff",
-      "credentials-decimal-refs.diff",
-      "fs-create-exclusive.diff",
-      "install-log-redaction.diff",
-      "piai-anthropic-opus55-thinking.diff",
-      "piai-google-openai-store.diff",
-      "piai-mistral-openai-store.diff",
-      "plugin-manager-active-run-guard.diff",
-      "plugin-manager-cancel-tree-confirmation.diff",
-      "preset-legacy-delegation.diff",
-      "route-guard.diff",
-      "client-hmr-closed-response.diff",
-      "client-modules-combo-rebuild.diff",
-      "client-modules-manifest-read.diff",
-      "client-modules-combo-buffer.diff",
-      "client-chunk-empty-path.diff",
-      "schemastery-json-context.diff",
-      "session-title-word-prefix.diff",
-      "str-editor-view-prefix.diff",
-      "web-composer-mobile-newline.diff",
-      "z-plugin-install-log-utf8.diff",
-      "zz-direct-runtime.diff",
-      "zzz-config-editor-path.diff",
-      "zzz-fs-replace-all-count.diff",
-      "zzz-title-cache-refresh.diff",
-      "zzzz-plugin-config-readability.diff",
-      "zzzzz-plugin-config-bundles.diff",
-      "zzzzzz-session-deletion.diff",
-      "zzzzzzz-atomic-claim-write-failure.diff",
-      "zzzzzzz-atomic-lock-write-failure.diff",
-      "zzzzzzz-bundle-membership.diff",
-      "zzzzzzz-domain-owner-dispose.diff",
-      "zzzzzzz-file-query-normalization.diff",
-      "zzzzzzz-file-reference-owner-dispose.diff",
-      "file-reference-hidden-paths.diff",
-      "zzzzzzz-grep-retention-preview.diff",
-      "glob-card-source-retention.diff",
-      "file-reference-basename-match.diff",
-      "file-reference-ranked-page.diff",
-      "file-reference-score-upper-bound.diff",
-      "zzzzzzz-input-recovery.diff",
-      "zzzzzzz-job-follow-removal.diff",
-      "search-card-byte-budget.diff",
-      "zzzzzzz-job-ring-trim.diff",
-      "zzzzzzz-jsonl-root-check-retry.diff",
-      "job-release-producer-cancel.diff",
-      "zzzzzzz-mcp-resource-lookup.diff",
-      "zzzzzzz-piai-developer-tools.diff",
-      "zzzzzzz-plugin-list-index.diff",
-      "zzzzzzz-preset-owner-dispose.diff",
-      "zzzzzzz-prompt-tool-order.diff",
-      "zzzzzzz-query-open-retry.diff",
-      "zzzzzzz-reference-drop-size.diff",
-      "zzzzzzz-reference-encoding.diff",
-      "otel-product-transport-lazy.diff",
-      "otel-log-transformer-imports.diff",
-      "otel-stable-attributes-imports.diff",
-      "zzzzzzz-retainer-decode-copy.diff",
-      "zzzzzzz-settings-local-redaction.diff",
-      "zzzzzzz-skill-watcher-recheck.diff",
-      "skill-catalog-frontmatter-retention.diff",
-      "zzzzzzz-spill-write-cleanup.diff",
-      "zzzzzzz-terminal-byte-length.diff",
-      "zzzzzzz-time-zone-dedup.diff",
-      "zzzzzzz-web-fetch-redirect-cleanup.diff",
-      "zzzzzzz-workspace-observation-queue.diff",
-      "zzzzzzzz-model-defaults.diff",
-      "zzzzzzzz-schedule-authorization.diff",
-      "zzzzzzzzz-credentials-disposal.diff",
-      "zzzzzzzzz-developer-header-lookup.diff",
-      "zzzzzzzzz-job-result-bytes.diff",
-      "zzzzzzzzz-materialize-temp.diff",
-      "zzzzzzzzz-plugin-detail-body-cancel.diff",
-      "zzzzzzzzz-plugin-manager-metadata-inventory.diff",
-      "zzzzzzzzz-prompt-admission.diff",
-      "zzzzzzzzz-schedule-run-cancel.diff",
-      "zzzzzzzzz-session-event-admission.diff",
-      "zzzzzzzzz-session-id-membership.diff",
-      "zzzzzzzzz-session-live-fingerprint.diff",
-      "zzzzzzzzz-stats-attempt-token.diff",
-      "zzzzzzzzz-subprocess-idle-read.diff",
-      "zzzzzzzzz-subprocess-utf8-cursor.diff",
-      "zzzzzzzzz-subprocess-zsingle-read.diff",
-      "zzzzzzzzz-subprocess-zzspill-write-all.diff",
-      "zzzzzzzzz-subprocess-zzzero-tail.diff",
-      "subprocess-latest-chunk.diff",
-      "zzzzzzzzz-terminal-tail.diff",
-      "zzzzzzzzz-tool-history-lookup.diff",
-      "zzzzzzzzz-workspace-domain-close.diff",
-      "zzzzzzzzzz-agent-team-input-recovery.diff",
-      "zzzzzzzzzz-plugin-manager-log-write-all.diff",
-      "zzzzzzzzzz-plugin-update-selection.diff",
-      "zzzzzzzzzz-session-export-descendant-refs.diff",
-      "zzzzzzzzzz-terminal-readiness-clock.diff",
-      "zzzzzzzzzz-workspace-watch-error.diff",
-      "zzzzzzzzzzz-plugin-operations-log-utf8.diff",
-      "zzzzzzzzzzz-plugin-update-precondition.diff",
-      "zzzzzzzzzzzz-plan-pending-restore.diff",
-      "zzzzzzzzzzzz-plugin-update-hmr-selection.diff",
-      "zzzzzzzzzzzzz-plan-failed-command-pending.diff",
-      "zzzzzzzzzzzzz-plugin-update-hmr-precondition.diff",
-      "zzzzzzzzzzzzzz-plugin-manager-lock-lifetime.diff",
-      "plugin-manager-execa-lazy.diff",
-      "zzzzzzzzzzzzzzz-read-line-surrogate.diff",
-      "zzzzzzzzzzzzzzz-workflow-result-unicode.diff",
-      "zzzzzzzzzzzzzzzz-read-line-cr-truncation.diff",
-      "read-window-source-retention.diff",
-      "zzzzzzzzzzzzzzzzz-web-fetch-unicode.diff",
-      "zzzzzzzzzzzzzzzzzz-skill-catalog-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzz-fs-text-bom.diff",
-      "zzzzzzzzzzzzzzzzzzzz-session-list-isolation.diff",
-      "zzzzzzzzzzzzzzzzzzzzz-turn-outline-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzzzzz-context-summary-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzz-image-display-name-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzz-ralph-result-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzz-repeat-json-own-key.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzz-repeat-preview-unicode.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzz-json-equality-own-keys.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-recovery-index.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzz-tool-result-codepoint-count.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzz-attachment-staging-error.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-reference-retention-size.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-search-snippet-window.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
-      "fs-create-link-denial.diff",
-      "fs-publication-short-names.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-patch-equal-width.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-instruction-encoding-reuse.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-str-editor-bom.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-sqlite-document-count.diff",
-      "session-cold-unused-fingerprint.diff",
-      "sqlite-highlight-byte-count.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-lifecycle-enumeration.diff",
-      "jsonl-materialize-rename.diff",
-      "jsonl-migration-link-fallback.diff",
-      "jsonl-decoder-stream-buffer.diff",
-      "attachment-link-fallback.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-group-own-key.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller-bundle.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
-      "piai-discovery-response-cancel.diff",
-      "attachment-direct-boundary.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-recall-gates.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-signals.diff",
-      "tool-author-annotation-keys.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end.diff",
-      "tool-schema-keyword-types.diff",
-      "tool-schema-intrinsic-source.diff",
-      "tool-schema-rule-pair-fields.diff",
-      "tool-schema-local-intrinsic-identity.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-retry.diff",
-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff",
-      "terminal-job-cancel.diff",
-      "provider-discovery-headers.diff",
-      "session-format-error.diff",
-      "session-queue-steer-deletion.diff",
-      "webserver-resource-abort.diff",
-      "jsonl-header-first-read.diff",
-      "rrule-negative-position-range.diff",
-      "rrule-weekly-first-period.diff",
-      "rrule-mixed-byday.diff",
-      "input-trigger-source-recovery.diff",
-      "jsonl-frozen-live-event.diff",
-      "jsonl-identical-cold-read.diff",
-      "web-preset-save-freshness.diff",
-      "web-search-key-write-result.diff",
-      "deepseek-attachment-error.diff",
-      "fork-default-effort.diff",
-      "config-editor-lock-order.diff",
-      "config-editor-empty-layer-copy.diff",
-      "piai-overflow-output-limit.diff",
-      "schedule-authorization-availability.diff",
-      "schedule-task-schema-on-demand.diff",
-      "schedule-private-scope.diff",
-      "deepseek-refusal.diff",
-      "deepseek-unnamed-stream-error.diff",
-      "web-empty-reply-notice.diff",
-      "profile-root-installation-precedence.diff",
-      "plugin-compatibility-exact-version.diff",
-      "profile-sibling-package-lookup.diff",
-      "profile-runtime-version-validation.diff",
-      "profile-runtime-version-preflight.diff",
-      "profile-telemetry-compose-on-opt-out.diff",
-      "messages-usage-evidence.diff",
-      "piai-usage-evidence.diff",
-      "piai-tool-call-id.diff",
-      "piai-bedrock-usage-evidence.diff",
-      "empty-tool-name-replay.diff",
-      "piai-dashscope-system-role.diff",
-      "companion-phone-memory-request.diff",
-      "companion-auxiliary-single-request.diff",
-      "companion-chat-usage-receipts.diff",
-      "companion-task-approval-turn.diff",
-      "companion-task-approval-cause.diff",
-      "companion-notes-files.diff",
-      "companion-task-storage.diff",
-      "companion-public-lookup-observer.diff",
-      "companion-lookup-answer-window.diff",
-      "ohos-api-gateway-idle.diff",
-      "companion-find-drafts-files.diff",
-      "companion-read-file-capacity.diff",
-      "companion-compare-output-window.diff",
-      "companion-screen-image.diff",
+      "companion-initial-provider-rejection.diff",
       "companion-screen-piai-image.diff",
       "companion-agent-model-call.diff",
       "office-parent-font-import.diff",
@@ -3438,6 +3438,264 @@
       "ohos-piai-empty-models.diff",
       "projection-current-state.diff",
       "brotli-packed-dictionary.diff",
+      "companion-screen-lines.diff",
+      "companion-screen-lines-rpc.diff",
+      "phone-task-call-run-id.diff",
+      "phone-model-minimum-reasoning.diff",
+      "companion-screen-empty-piai.diff",
+      "piai-anthropic-split-crlf.diff",
+      "phone-task-dispatch-seq.diff",
+      "companion-screen-detail.diff",
+      "companion-screen-line-checkpoint.diff",
+      "piai-partial-openai-usage.diff",
+      "piai-anthropic-initial-rejection.diff",
+      "piai-responses-completed-disconnect.diff"
+    ],
+    "ohos": [
+      "cordis-effect-dispose-completion.diff",
+      "cordis-effect-setup-retention.diff",
+      "cordis-inspect-catalog-on-query.diff",
+      "cordis-reflect-empty-notify.diff",
+      "credentials-decimal-refs.diff",
+      "fs-create-exclusive.diff",
+      "install-log-redaction.diff",
+      "piai-anthropic-opus55-thinking.diff",
+      "piai-google-openai-store.diff",
+      "piai-mistral-openai-store.diff",
+      "piai-responses-final-text.diff",
+      "plugin-manager-active-run-guard.diff",
+      "plugin-manager-cancel-tree-confirmation.diff",
+      "preset-legacy-delegation.diff",
+      "route-guard.diff",
+      "client-hmr-closed-response.diff",
+      "client-modules-combo-rebuild.diff",
+      "client-modules-manifest-read.diff",
+      "client-modules-combo-buffer.diff",
+      "client-chunk-empty-path.diff",
+      "schemastery-json-context.diff",
+      "session-title-word-prefix.diff",
+      "str-editor-view-prefix.diff",
+      "web-composer-mobile-newline.diff",
+      "z-plugin-install-log-utf8.diff",
+      "zz-direct-runtime.diff",
+      "zzz-config-editor-path.diff",
+      "zzz-fs-replace-all-count.diff",
+      "zzz-title-cache-refresh.diff",
+      "zzzz-plugin-config-readability.diff",
+      "zzzzz-plugin-config-bundles.diff",
+      "zzzzzz-session-deletion.diff",
+      "zzzzzzz-atomic-claim-write-failure.diff",
+      "zzzzzzz-atomic-lock-write-failure.diff",
+      "zzzzzzz-bundle-membership.diff",
+      "zzzzzzz-domain-owner-dispose.diff",
+      "zzzzzzz-file-query-normalization.diff",
+      "zzzzzzz-file-reference-owner-dispose.diff",
+      "file-reference-hidden-paths.diff",
+      "zzzzzzz-grep-retention-preview.diff",
+      "glob-card-source-retention.diff",
+      "file-reference-basename-match.diff",
+      "file-reference-ranked-page.diff",
+      "file-reference-score-upper-bound.diff",
+      "zzzzzzz-input-recovery.diff",
+      "zzzzzzz-job-follow-removal.diff",
+      "search-card-byte-budget.diff",
+      "zzzzzzz-job-ring-trim.diff",
+      "zzzzzzz-jsonl-root-check-retry.diff",
+      "job-release-producer-cancel.diff",
+      "zzzzzzz-mcp-resource-lookup.diff",
+      "zzzzzzz-piai-developer-tools.diff",
+      "zzzzzzz-plugin-list-index.diff",
+      "zzzzzzz-preset-owner-dispose.diff",
+      "zzzzzzz-prompt-tool-order.diff",
+      "zzzzzzz-query-open-retry.diff",
+      "zzzzzzz-reference-drop-size.diff",
+      "zzzzzzz-reference-encoding.diff",
+      "otel-product-transport-lazy.diff",
+      "otel-log-transformer-imports.diff",
+      "otel-stable-attributes-imports.diff",
+      "zzzzzzz-retainer-decode-copy.diff",
+      "zzzzzzz-settings-local-redaction.diff",
+      "zzzzzzz-skill-watcher-recheck.diff",
+      "skill-catalog-frontmatter-retention.diff",
+      "zzzzzzz-spill-write-cleanup.diff",
+      "zzzzzzz-terminal-byte-length.diff",
+      "zzzzzzz-time-zone-dedup.diff",
+      "zzzzzzz-web-fetch-redirect-cleanup.diff",
+      "zzzzzzz-workspace-observation-queue.diff",
+      "zzzzzzzz-model-defaults.diff",
+      "zzzzzzzz-schedule-authorization.diff",
+      "zzzzzzzzz-credentials-disposal.diff",
+      "zzzzzzzzz-developer-header-lookup.diff",
+      "zzzzzzzzz-job-result-bytes.diff",
+      "zzzzzzzzz-materialize-temp.diff",
+      "zzzzzzzzz-plugin-detail-body-cancel.diff",
+      "zzzzzzzzz-plugin-manager-metadata-inventory.diff",
+      "zzzzzzzzz-prompt-admission.diff",
+      "zzzzzzzzz-schedule-run-cancel.diff",
+      "zzzzzzzzz-session-event-admission.diff",
+      "zzzzzzzzz-session-id-membership.diff",
+      "zzzzzzzzz-session-live-fingerprint.diff",
+      "zzzzzzzzz-stats-attempt-token.diff",
+      "zzzzzzzzz-subprocess-idle-read.diff",
+      "zzzzzzzzz-subprocess-utf8-cursor.diff",
+      "zzzzzzzzz-subprocess-zsingle-read.diff",
+      "zzzzzzzzz-subprocess-zzspill-write-all.diff",
+      "zzzzzzzzz-subprocess-zzzero-tail.diff",
+      "subprocess-latest-chunk.diff",
+      "zzzzzzzzz-terminal-tail.diff",
+      "zzzzzzzzz-tool-history-lookup.diff",
+      "zzzzzzzzz-workspace-domain-close.diff",
+      "zzzzzzzzzz-agent-team-input-recovery.diff",
+      "zzzzzzzzzz-plugin-manager-log-write-all.diff",
+      "zzzzzzzzzz-plugin-update-selection.diff",
+      "zzzzzzzzzz-session-export-descendant-refs.diff",
+      "zzzzzzzzzz-terminal-readiness-clock.diff",
+      "zzzzzzzzzz-workspace-watch-error.diff",
+      "zzzzzzzzzzz-plugin-operations-log-utf8.diff",
+      "zzzzzzzzzzz-plugin-update-precondition.diff",
+      "zzzzzzzzzzzz-plan-pending-restore.diff",
+      "zzzzzzzzzzzz-plugin-update-hmr-selection.diff",
+      "zzzzzzzzzzzzz-plan-failed-command-pending.diff",
+      "zzzzzzzzzzzzz-plugin-update-hmr-precondition.diff",
+      "zzzzzzzzzzzzzz-plugin-manager-lock-lifetime.diff",
+      "plugin-manager-execa-lazy.diff",
+      "zzzzzzzzzzzzzzz-read-line-surrogate.diff",
+      "zzzzzzzzzzzzzzz-workflow-result-unicode.diff",
+      "zzzzzzzzzzzzzzzz-read-line-cr-truncation.diff",
+      "read-window-source-retention.diff",
+      "zzzzzzzzzzzzzzzzz-web-fetch-unicode.diff",
+      "zzzzzzzzzzzzzzzzzz-skill-catalog-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzz-fs-text-bom.diff",
+      "zzzzzzzzzzzzzzzzzzzz-session-list-isolation.diff",
+      "zzzzzzzzzzzzzzzzzzzzz-turn-outline-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzzzzz-context-summary-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzz-image-display-name-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzz-ralph-result-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzz-repeat-json-own-key.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzz-repeat-preview-unicode.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzz-json-equality-own-keys.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-recovery-index.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzz-tool-result-codepoint-count.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzz-attachment-staging-error.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-reference-retention-size.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-search-snippet-window.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
+      "fs-create-link-denial.diff",
+      "fs-publication-short-names.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-patch-equal-width.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-instruction-encoding-reuse.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-str-editor-bom.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-sqlite-document-count.diff",
+      "session-cold-unused-fingerprint.diff",
+      "sqlite-highlight-byte-count.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-lifecycle-enumeration.diff",
+      "jsonl-materialize-rename.diff",
+      "jsonl-migration-link-fallback.diff",
+      "jsonl-decoder-stream-buffer.diff",
+      "attachment-link-fallback.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-group-own-key.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller-bundle.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
+      "piai-discovery-response-cancel.diff",
+      "attachment-direct-boundary.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-recall-gates.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-signals.diff",
+      "tool-author-annotation-keys.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end.diff",
+      "tool-schema-keyword-types.diff",
+      "tool-schema-intrinsic-source.diff",
+      "tool-schema-rule-pair-fields.diff",
+      "tool-schema-local-intrinsic-identity.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-retry.diff",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff",
+      "terminal-job-cancel.diff",
+      "provider-discovery-headers.diff",
+      "session-format-error.diff",
+      "session-queue-steer-deletion.diff",
+      "webserver-resource-abort.diff",
+      "jsonl-header-first-read.diff",
+      "rrule-negative-position-range.diff",
+      "rrule-weekly-first-period.diff",
+      "rrule-mixed-byday.diff",
+      "input-trigger-source-recovery.diff",
+      "jsonl-frozen-live-event.diff",
+      "jsonl-identical-cold-read.diff",
+      "web-preset-save-freshness.diff",
+      "web-search-key-write-result.diff",
+      "deepseek-attachment-error.diff",
+      "fork-default-effort.diff",
+      "config-editor-lock-order.diff",
+      "config-editor-empty-layer-copy.diff",
+      "piai-overflow-output-limit.diff",
+      "schedule-authorization-availability.diff",
+      "schedule-task-schema-on-demand.diff",
+      "schedule-private-scope.diff",
+      "deepseek-refusal.diff",
+      "deepseek-unnamed-stream-error.diff",
+      "web-empty-reply-notice.diff",
+      "profile-root-installation-precedence.diff",
+      "plugin-compatibility-exact-version.diff",
+      "profile-sibling-package-lookup.diff",
+      "profile-runtime-version-validation.diff",
+      "profile-runtime-version-preflight.diff",
+      "profile-telemetry-compose-on-opt-out.diff",
+      "messages-usage-evidence.diff",
+      "piai-usage-evidence.diff",
+      "piai-tool-call-id.diff",
+      "piai-bedrock-usage-evidence.diff",
+      "empty-tool-name-replay.diff",
+      "piai-dashscope-system-role.diff",
+      "piai-google-tool-signature.diff",
+      "companion-phone-memory-request.diff",
+      "companion-auxiliary-single-request.diff",
+      "companion-chat-usage-receipts.diff",
+      "companion-task-approval-turn.diff",
+      "companion-task-approval-cause.diff",
+      "companion-notes-files.diff",
+      "companion-task-storage.diff",
+      "companion-public-lookup-observer.diff",
+      "companion-lookup-answer-window.diff",
+      "ohos-api-gateway-idle.diff",
+      "companion-find-drafts-files.diff",
+      "companion-read-file-capacity.diff",
+      "companion-compare-output-window.diff",
+      "companion-screen-image.diff",
+      "companion-initial-provider-rejection.diff",
+      "companion-screen-piai-image.diff",
+      "companion-agent-model-call.diff",
+      "office-parent-font-import.diff",
+      "companion-receipt-file-bytes.diff",
+      "web-table-pipes.diff",
+      "ohos-web-converter-lazy.diff",
+      "office-converter-lazy.diff",
+      "office-data-buffer-scope.diff",
+      "input-recovery.diff",
+      "ohos-client-hmr-idle.diff",
+      "ohos-skill-root-events.diff",
+      "ohos-piai-empty-models.diff",
+      "projection-current-state.diff",
+      "brotli-packed-dictionary.diff",
+      "companion-screen-lines.diff",
+      "companion-screen-lines-rpc.diff",
+      "phone-task-call-run-id.diff",
+      "phone-model-minimum-reasoning.diff",
+      "companion-screen-empty-piai.diff",
+      "piai-anthropic-split-crlf.diff",
+      "phone-task-dispatch-seq.diff",
+      "companion-screen-detail.diff",
+      "companion-screen-line-checkpoint.diff",
+      "piai-partial-openai-usage.diff",
+      "piai-anthropic-initial-rejection.diff",
+      "piai-responses-completed-disconnect.diff",
       "ohos-attachment-publication.diff",
       "ohos-attachment-diagnostic.diff",
       "ohos-hap-native-libraries.diff",

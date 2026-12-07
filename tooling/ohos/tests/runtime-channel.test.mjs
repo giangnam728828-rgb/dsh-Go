@@ -183,8 +183,8 @@ await fs.writeFile(path.join(temp, 'EntryAbility.mts'),
   `import { RuntimeController } from './RuntimeController.mts';\nimport { FlutterAbility } from '${hostFixtureUrl}';\n` +
   `const OhosKeyboardLog = class { attach() {} detach() {} setForeground() {} };\n` +
   `const VoicePlugin = { onForeground() {}, onBackground() {} };\n` +
-  `const SpeechPlugin = { onForeground() {}, onBackground() {} };\n` +
-  `const CompanionVoicePlugin = { onForeground() {}, onBackground() {} };\n` +
+  `const SpeechPlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
+  `const CompanionVoicePlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
   `const StreamingAsrPlugin = { onForeground() {}, onBackground() {} };\n` +
   `const MediaVideoPlugin = { onForeground() {}, onBackground() {}, onDestroy() {} };\n` +
   `const PictureShortcutPlugin = { onForeground() {}, onBackground() {} };\n` +
@@ -1498,6 +1498,37 @@ async function observeInstallFs(work, failSync) {
   try { return await work(events); }
   finally { Object.assign(fileIo, original); }
 }
+
+test('startup retries the durability barrier for an already-created attachment HOME', async () => {
+  const c = await controllerCase('attachment-home-fsync-retry');
+  await c.controller.install(false);
+  const runtime = c.dir + '/runtime';
+  const rootfs = runtime + '/rootfs';
+  const home = rootfs + '/root';
+  const start = () => c.controller.start(null, false, null, false);
+  let denyRootfsSync = true;
+  let failures = 0;
+  await observeInstallFs(async events => {
+    await assert.rejects(start(), /injected directory fsync failure/);
+    assert((await fs.stat(home)).isDirectory(), 'mkdir succeeded before the failed parent sync');
+    assert.equal(native.starts.length, 0);
+    await assert.rejects(start(), /injected directory fsync failure/);
+    assert.equal(failures, 2, 'an existing HOME must not skip its parent sync');
+    assert.equal(native.starts.length, 0);
+    denyRootfsSync = false;
+    const retry = events.length;
+    await start();
+    assert.equal(native.starts.length, 1);
+    const synced = events.slice(retry).filter(e => e.directory).map(e => e.path);
+    for (const directory of [c.dir, runtime, rootfs, home]) {
+      assert(synced.includes(directory), `missing startup sync: ${directory}`);
+    }
+  }, e => {
+    if (!denyRootfsSync || !e.directory || e.path !== rootfs) return false;
+    failures++;
+    return true;
+  });
+});
 
 test('install install batches payload directory commit after every file data sync', async () => {
   const c = await makeCase('install-commit-order');

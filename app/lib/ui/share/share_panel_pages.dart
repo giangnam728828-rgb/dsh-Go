@@ -312,7 +312,7 @@ class _FileTile extends StatelessWidget {
 /// ‹ 链接
 /// (  7 天  (( 30 天 ))  永久  )
 /// 🔒 端到端加密，服务器看不到内容
-/// ┌ 🔗 go.dshtui.com/c/a1B2c3D4e5 · 11 月 24 日到期 ┐
+/// ┌ 🔗 go.chimneys.ai/c/a1B2c3D4e5 · 11 月 24 日到期 ┐
 /// (复制链接) (二维码) (分享) (停止分享)       or  [ 生成链接 ]
 ///               我的分享链接
 /// ```
@@ -383,7 +383,10 @@ class _ShareLinkPageState extends State<ShareLinkPage> {
         ],
       ),
     );
-    if (ok == true) await model.stopLink();
+    if (ok != true) return;
+    // The page is taken down, as a delete on 我的分享 does.
+    Feel.thud();
+    await model.stopLink();
   }
 
   @override

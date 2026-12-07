@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:test/test.dart';
@@ -8,6 +9,75 @@ import 'package:test/test.dart';
 import 'p2_script_test_support.dart';
 
 void main() {
+  for (final rotate in [false, true]) {
+    test(
+      'queued edit retains its captured floor across ${rotate ? 'rotation and undo' : 'another data write'}',
+      () async {
+        final h = await ScriptFixture.open();
+        final character = await h.card('Queued edit');
+        final chat = await h.emptyChat(character);
+        final context = await h.context(chat, characterId: character);
+        const quiet = TavernScriptWriteOptions(refresh: TavernScriptRefresh.none);
+        await h.bridge.createChatMessages(context.id, [
+          for (final text in ['A', 'B', 'C']) TavernScriptMessageDraft(role: TavernScriptRole.assistant, message: text),
+        ], options: quiet);
+        final before = await h.bridge.getChatMessages(context.id, const TavernMessageRange());
+        final target = before.messages.last.ref;
+        final first = Completer<void>();
+        final release = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        final host = ScriptHost();
+        host.onDispatch = (event, _) async {
+          if (event.name == 'MESSAGE_EDITED' && event.nodeRef == before.messages.first.ref) {
+            first.complete();
+            await release.future;
+          }
+          return TavernScriptDispatchAck(eventId: event.eventId);
+        };
+        h.bridge.attachHost(host);
+        final terminal = h.bridge
+            .watchEvents(chatId: chat)
+            .firstWhere(
+              (event) =>
+                  event.name == 'MESSAGE_EDITED' && event.dispatch.nodeRef == target && event.phase != 'published',
+            );
+        await h.bridge.setChatMessages(context.id, [
+          TavernScriptMessagePatch(messageId: 0, fields: {'message': 'A1'}),
+        ], options: quiet);
+        await first.future;
+        await h.bridge.setChatMessages(context.id, [
+          TavernScriptMessagePatch(ref: target, fields: {'message': 'C1'}),
+        ], options: quiet);
+        final captured = await h.bridge.snapshot(context.id);
+        if (rotate) {
+          // Structural writes cancel pending hooks; undo restores the physical node.
+          await h.bridge.rotateChatMessages(context.id, 0, 2, 3, options: quiet);
+          final deletion = await h.engine.deleteFrom(chat, target.nodeId);
+          expect(await h.engine.undoDeleteFrom(chat, deletion), isTrue);
+          expect((await h.engine.path(chat)).first.nodeId, target.nodeId);
+        } else {
+          await h.bridge.setChatMessages(context.id, [
+            TavernScriptMessagePatch(messageId: 1, fields: {'message': 'B1'}),
+          ], options: quiet);
+          expect(host.deliveries.where((event) => event.name == 'MESSAGE_EDITED'), hasLength(1));
+        }
+        release.complete();
+        final event = await terminal;
+        expect(event.phase, rotate ? 'failed' : 'acknowledged');
+        expect(event.issues.any((issue) => issue.cancelled), rotate);
+        expect(event.dispatch.nodeRef, target);
+        expect(event.dispatch.messageId, 2);
+        expect(event.dispatch.swipeId, 0);
+        expect(event.dispatch.pathRevision, captured.pathRevision);
+        expect(event.seq, greaterThan(captured.lastSeq));
+        expect(host.deliveries.any((delivery) => delivery.eventId == event.dispatch.eventId), !rotate);
+        h.expectNoGeneration();
+      },
+    );
+  }
+
   test('preparation freezes real writes and prompt visibility before nonblocking SENT', () async {
     final h = await ScriptFixture.open(allowModel: true);
     final character = await h.card('Prepare', greeting: 'G');
@@ -818,6 +888,64 @@ void main() {
     expect(turn.values.whereType<TavernTurnDone>().single.hookIssues, isNotEmpty);
     expect(h.requests, hasLength(1));
   }, timeout: const Timeout(Duration(seconds: 15)));
+
+  test('native sibling selection by identity restores descendants and reports the current swipe', () async {
+    final h = await ScriptFixture.open();
+    final character = await h.card('Branches');
+    final jsonl = [
+      {'chat_metadata': {}},
+      {
+        'name': 'Guide',
+        'is_user': false,
+        'mes': 'B',
+        'swipes': ['A', 'B', 'C'],
+        'swipe_id': 1,
+      },
+      {'name': 'You', 'is_user': true, 'mes': 'child of B'},
+    ].map(jsonEncode).join('\n');
+    final imported = await h.engine.importChats(character, [
+      TavernChatFile(fileName: 'branches.jsonl', bytes: Uint8List.fromList(utf8.encode('$jsonl\n'))),
+    ]);
+    final chat = imported.chatIds.single;
+    final nodes = {for (final n in await h.engine.tree(chat)) n.preview: n.nodeId};
+    final b = nodes['B']!;
+    final c = nodes['C']!;
+    expect((await h.engine.path(chat)).first.siblingIndex, 1);
+    await h.engine.deleteFrom(chat, nodes['A']!);
+    await h.context(chat, characterId: character);
+    final host = ScriptHost();
+    h.bridge.attachHost(host);
+    final watched = ScriptEvents(h.bridge.watchEvents(chatId: chat));
+    Future<void> expectSwipe(String oldId, String newId, int index) async {
+      final event = await watched.until(
+        (e) => e.name == 'MESSAGE_SWIPED' && e.phase == 'acknowledged' && e.dispatch.nodeRef?.nodeId == newId,
+      );
+      expect(event.dispatch.nodeRef, TavernScriptMessageRef(chatId: chat, nodeId: newId));
+      expect(event.dispatch.swipeId, index);
+      expect(event.dispatch.args, [
+        {
+          'oldRef': {'chatId': chat, 'nodeId': oldId},
+          'newRef': {'chatId': chat, 'nodeId': newId},
+          'swipeId': index,
+        },
+      ]);
+    }
+
+    // An explicit position still selects another sibling. B's old position belongs to C now.
+    await h.engine.selectSibling(chat, b, 1);
+    expect((await h.engine.path(chat)).single.nodeId, c);
+    await expectSwipe(b, c, 1);
+    await h.engine.selectSibling(chat, b);
+    expect((await h.engine.path(chat)).map((n) => n.nodeId), [b, nodes['child of B']]);
+    await expectSwipe(c, b, 0);
+
+    final other = await h.engine.createChat(character);
+    await expectLater(h.engine.selectSibling(other, b), throwsStateError);
+    await expectLater(h.engine.selectSibling(chat, nodes['A']!), throwsStateError);
+    await expectLater(h.engine.selectSibling(chat, b, 2), throwsRangeError);
+    expect(host.deliveries.where((e) => e.name == 'MESSAGE_SWIPED'), hasLength(2));
+    expect((await h.engine.path(chat)).map((n) => n.nodeId), [b, nodes['child of B']]);
+  });
 
   test('raw CRUD maps its own events without fabricating sent received or rendered events', () async {
     final h = await ScriptFixture.open();

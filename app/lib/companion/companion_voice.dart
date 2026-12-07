@@ -12,6 +12,7 @@ import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show CharacterRange;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -190,6 +191,7 @@ class CompanionSpeaker {
   final _events = StreamController<CompanionVoiceEvent>.broadcast();
 
   CompanionVoiceSettings _settings = const CompanionVoiceSettings();
+  final _stops = StreamController<void>.broadcast(sync: true);
   bool _phoneReady = false;
   Future<void> _phoneLines = Future.value();
   int _generation = 0;
@@ -210,6 +212,8 @@ class CompanionSpeaker {
   String? lastError;
 
   Stream<CompanionVoiceEvent> get events => _events.stream;
+  /// A preview or another caller can stop a sentence before native playback knows its ID.
+  Stream<void> get stops => _stops.stream;
 
   /// The settings to speak with from now on; a different source cuts what is under way.
   set settings(CompanionVoiceSettings next) {
@@ -269,6 +273,7 @@ class CompanionSpeaker {
     _ends.clear();
     if (!_cut.isCompleted) _cut.complete();
     _cut = Completer<void>();
+    if (!_stops.isClosed) _stops.add(null);
     unawaited(_voice.stop());
   }
 
@@ -312,9 +317,6 @@ class CompanionSpeaker {
   Future<CompanionVoiceAudio?> _fetch(CompanionVoiceSettings settings, String text) async {
     if (_ohos) {
       lastError = 'unsupported voice format';
-      // Keep the existing per-line system fallback, including a first line
-      // arriving before ready's warm-up. The pump can still leave on _cut.
-      if (!_phoneReady) await warmPhone();
       return null;
     }
     final client = _client();
@@ -371,6 +373,11 @@ class CompanionSpeaker {
             }
           }
           if (line.generation != _generation) continue;
+          if (!started && !_phoneReady) {
+            // The phone may still be starting when the first external line fails.
+            await Future.any([warmPhone(), cut]);
+            if (line.generation != _generation) continue;
+          }
           if (!started && _phoneReady) {
             _events.add(CompanionVoiceEvent(CompanionVoiceEventType.fallback, line.id));
             if (line.text.length > _systemSpeechLimit) {
@@ -493,6 +500,7 @@ class CompanionSpeaker {
   void dispose() {
     stop();
     unawaited(_native.cancel());
+    unawaited(_stops.close());
     unawaited(_events.close());
   }
 }
@@ -546,17 +554,19 @@ final speechSpeakerProvider = Provider<CompanionSpeaker>((ref) {
 const _systemSpeechLimit = 3999;
 final companionSentenceEnd = RegExp(r'[。！？!?…~～]');
 
-/// Lossless, bounded pieces for the phone's synthesizer. Keep surrogate pairs
-/// together and prefer the last sentence end inside the available space.
+/// Lossless, bounded text for the phone synthesizer. Keep a written character
+/// in one utterance when it fits, preferring complete sentences.
 Iterable<String> companionSystemSpeechParts(String text, {int limit = _systemSpeechLimit}) sync* {
   for (var start = 0; start < text.length;) {
     var end = text.length;
     if (end - start > limit) {
       end = start + limit;
-      final boundary = companionSentenceEnd.allMatches(text.substring(start, end)).lastOrNull;
-      if (boundary != null) {
-        end = start + boundary.end;
+      final whole = CharacterRange.at(text, end).stringBeforeLength;
+      if (whole > start) {
+        final stop = companionSentenceEnd.allMatches(text.substring(start, whole)).lastOrNull;
+        end = stop == null ? whole : text.length - CharacterRange.at(text, start + stop.end).stringAfterLength;
       } else if ((text.codeUnitAt(end - 1) & 0xfc00) == 0xd800) {
+        // One grapheme exceeds the native limit. Keep its Unicode scalars intact.
         end--;
       }
     }
@@ -611,16 +621,19 @@ class CompanionPhoneLines {
 /// Each time the person stops her phone work from outside her room (the
 /// island, the pill, the notification): a task of hers seen running, now
 /// stopped by them. Her voice stops with it.
-Stream<void> companionPhoneUserStops(Stream<PhoneStatus> statuses) {
-  final running = <String>{};
+/// A local Full room's native tools retain the Host session ID.
+Stream<void> companionPhoneUserStops(Stream<PhoneStatus> statuses, {String? Function()? fullSessionId}) {
+  final running = <(String, int?)>{};
   return statuses.expand((status) {
     var stopped = false;
     for (final task in status.tasks) {
       final id = task.sessionId;
-      if (id == null || companionPhoneWindow(id) == null) continue;
+      if (id == null || (companionPhoneWindow(id) == null && id != fullSessionId?.call())) continue;
+      // A stopped old task can remain beside a new one in the same Full session.
+      final key = (id, task.id);
       if (!task.stopped) {
-        running.add(id);
-      } else if (running.remove(id) && task.stopSource == 'USER') {
+        running.add(key);
+      } else if (running.remove(key) && task.stopSource == 'USER') {
         stopped = true;
       }
     }

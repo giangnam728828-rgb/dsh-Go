@@ -104,12 +104,17 @@ async function responsesBody(model, options, scope, readImage) {
     }
     return item
   })
+  if (options.system) {
+    input.unshift({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: options.system }] })
+  }
   if (options.tools?.length) {
-    input.unshift({ type: 'additional_tools', role: 'developer', tools: convertResponsesTools(options.tools) })
+    // Keep the initial developer messages cacheable without moving tools past conversation turns.
+    let toolIndex = 0
+    while (input[toolIndex]?.role === 'developer') toolIndex++
+    input.splice(toolIndex, 0, { type: 'additional_tools', role: 'developer', tools: convertResponsesTools(options.tools) })
   }
   return {
     model: model.id, input, store: false, stream: true,
-    ...(options.system ? { instructions: options.system } : {}),
     ...(options.reasoningEffort === undefined ? {} : { reasoning: { effort: options.reasoningEffort } }),
   }
 }
@@ -239,8 +244,15 @@ async function* decodeResponse(response, request, model) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
   }
-  let failure
-  const decoded = processResponsesStream(responsesEvents(response, request.signal), output, events, model)
+  let failure, emptyResponseCompleted = false
+  const decoded = processResponsesStream(responsesEvents(response, request.signal), output, events, model, {
+    onProviderStreamEvent(event) {
+      if (event.type === 'response.completed') {
+        // A terminal frame may list output items that the stream decoder never saw.
+        emptyResponseCompleted = Array.isArray(event.response.output) && event.response.output.length === 0
+      }
+    },
+  })
     .catch((error) => { failure = error })
     .finally(() => events.end(output))
   const tools = []
@@ -272,7 +284,11 @@ async function* decodeResponse(response, request, model) {
   await decoded
   request.signal.throwIfAborted()
   if (failure) throw failure
-  if (!output.content.length) throw new LlmError('OpenAI completed without any output.', EMPTY_RESPONSE_CODE)
+  if (!output.content.length) {
+    const error = new LlmError('OpenAI completed without any output.', EMPTY_RESPONSE_CODE)
+    if (emptyResponseCompleted) error[Symbol.for('dsh-go.emptyResponseCompleted')] = true
+    throw error
+  }
   // An item-level done event is not enough to dispatch a local tool.
   for (const tool of tools) {
     request.signal.throwIfAborted()
@@ -297,7 +313,7 @@ export function registerSiwcProvider({ llm, oauth, getAttachments = () => undefi
   let catalogModels
   let disposed = false
 
-  async function request(path, signal, body) {
+  async function readAccessToken(signal) {
     signal.throwIfAborted()
     let token
     try {
@@ -313,29 +329,46 @@ export function registerSiwcProvider({ llm, oauth, getAttachments = () => undefi
     if (typeof token !== 'string' || !token || /\s/.test(token) || token.startsWith('sk-')) {
       throw new LlmError('Sign in with ChatGPT to use this provider.', 'SIWC_SIGN_IN_REQUIRED')
     }
-    const scope = body ? oauth.replayScope(token) : undefined
-    const payload = body ? await body(scope) : undefined
-    signal.throwIfAborted()
-    const response = await fetch(BASE_URL + path, {
-      method: body ? 'POST' : 'GET', signal, redirect: 'error',
-      headers: {
-        ...attributionHeaders(),
-        Authorization: 'Bearer ' + token,
-        Accept: body ? 'text/event-stream' : 'application/json',
-        ...(body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(body ? { body: JSON.stringify(payload) } : {}),
-    })
-    if (!response.ok) {
-      if (response.status === 401) oauth.rejectAccess(token)
-      const payload = await response.json().catch(() => null)
+    return token
+  }
+
+  async function request(path, signal, body) {
+    let token = await readAccessToken(signal)
+    const scope = oauth.replayScope(token)
+    const payload = body ? JSON.stringify(await body(scope)) : undefined
+    for (let retried = false; ; retried = true) {
       signal.throwIfAborted()
-      if (response.status !== 401 && payload?.error?.code === 'subscription_sharing_invalid_user') oauth.rejectAccess(token)
-      throw responseError(response, payload?.error, 'OpenAI HTTP ' + response.status, {
+      const response = await fetch(BASE_URL + path, {
+        method: body ? 'POST' : 'GET', signal, redirect: 'error',
+        headers: {
+          ...attributionHeaders(),
+          Authorization: 'Bearer ' + token,
+          Accept: body ? 'text/event-stream' : 'application/json',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: payload } : {}),
+      })
+      if (response.ok) return { response, token, scope }
+
+      const unauthorized = response.status === 401
+      if (unauthorized) oauth.rejectAccess(token)
+      const upstream = (await response.json().catch(() => null))?.error
+      signal.throwIfAborted()
+      const invalidUser = upstream?.code === 'subscription_sharing_invalid_user'
+      if (!unauthorized && invalidUser) oauth.rejectAccess(token)
+      // Retry only at HTTP admission, never after starting a stream. For a
+      // chat POST, require an explicit token rejection and the same grant scope.
+      if (!retried && scope && unauthorized && !invalidUser && (!body || upstream?.code === 'invalid_token')) {
+        const next = await readAccessToken(signal)
+        if (next !== token && oauth.replayScope(next) === scope) {
+          token = next
+          continue
+        }
+      }
+      throw responseError(response, upstream, 'OpenAI HTTP ' + response.status, {
         code: 'SIWC_HTTP_ERROR', status: response.status,
       })
     }
-    return { response, token, scope }
   }
 
   class SiwcAdapter extends LlmAdapter {

@@ -17,11 +17,14 @@ import 'package:dsh_app/ui/settings/appearance/launch_screen_section.dart';
 import 'package:dsh_app/ui/settings/appearance/wallpaper_section.dart';
 import 'package:dsh_app/ui/settings/settings_widgets.dart';
 import 'package:dsh_app/ui/theme/app_icons.dart';
+import 'package:dsh_app/ui/theme/theme.dart';
 import 'package:dsh_app/ui/wallpaper/wallpaper_editor_page.dart';
 import 'package:dsh_app/ui/wallpaper/wallpaper_preview_page.dart';
 import 'package:dsh_app/wallpaper/custom_wallpaper.dart';
 import 'package:dsh_app/wallpaper/wallpaper_import.dart';
+import 'package:dsh_app/wallpaper/wallpaper_video.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -176,7 +179,7 @@ void main() {
       await pump(tester);
       for (final (problem, text) in [
         (LaunchImportProblem.tooLarge, '图片超过 15 MB'),
-        (LaunchImportProblem.unsupported, '支持 PNG、JPEG 和 WebP'),
+        (LaunchImportProblem.unsupported, '支持 PNG、JPEG、WebP、GIF 和 MP4'),
         (LaunchImportProblem.unreadable, '无法读取这张图片'),
       ]) {
         import.next = (null, problem);
@@ -256,6 +259,42 @@ void main() {
       expect((stored.play, stored.guard), (false, false));
     });
 
+    testWidgets('a clip with sound: 播放视频, and 视频声音 stored when let go', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('wallpaper-clip');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/w.mp4')..writeAsBytesSync(const [0]);
+      final clip = CustomWallpaper(path: file.path, width: 720, height: 1280, poster: brightFixture, audio: true);
+      await pump(tester, stored: clip);
+      await scrollToWallpaper(tester);
+      final play = find.byKey(const ValueKey('wallpaper-play'));
+      expect(find.descendant(of: play, matching: find.text('播放视频')), findsOne);
+      final volume = find.byKey(const ValueKey('wallpaper-volume'));
+      await tester.ensureVisible(volume);
+      await tester.pump();
+      expect(
+        find.descendant(of: volume, matching: find.text('0%')),
+        findsOne,
+        reason: 'silent at first',
+      );
+      await tester.drag(find.descendant(of: volume, matching: find.byType(Slider)), const Offset(2000, 0));
+      await settle(tester);
+      expect((await CustomWallpaper.load())!.volume, 1);
+      expect(find.text('更换图片或视频'), findsOne);
+    });
+
+    testWidgets('a silent clip: 播放视频, no 视频声音', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('wallpaper-clip');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/w.mp4')..writeAsBytesSync(const [0]);
+      await pump(
+        tester,
+        stored: CustomWallpaper(path: file.path, width: 720, height: 1280, poster: brightFixture),
+      );
+      await scrollToWallpaper(tester);
+      expect(find.byKey(const ValueKey('wallpaper-play')), findsOne);
+      expect(find.byKey(const ValueKey('wallpaper-volume')), findsNothing);
+    });
+
     testWidgets('dark: the tone slider is 压暗', (tester) async {
       await pump(tester, stored: fixtureWallpaper(brightFixture), brightness: Brightness.dark);
       expect(find.descendant(of: find.byKey(const ValueKey('wallpaper-tone')), matching: find.text('压暗')), findsOne);
@@ -276,6 +315,37 @@ void main() {
       await tester.tapAt(const Offset(195, 400));
       await settle(tester);
       expect(find.byType(WallpaperPreviewPage), findsNothing);
+    });
+
+    testWidgets('a video wallpaper plays live inside the settings mini phone and preview shows paused status', (
+      tester,
+    ) async {
+      final prevLinger = WallpaperVideo.linger;
+      WallpaperVideo.linger = Duration.zero;
+      addTearDown(() => WallpaperVideo.linger = prevLinger);
+      const channel = MethodChannel('dsh/launch_clip');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'open') return {'texture': 42, 'rotation': 0, 'showing': true};
+        return null;
+      });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
+      );
+      final dir = Directory.systemTemp.createTempSync('wallpaper-live-mini');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/w.mp4')..writeAsBytesSync(const [0]);
+      final clip = CustomWallpaper(path: file.path, width: 720, height: 1280, poster: brightFixture);
+      await pump(tester, stored: clip, animations: true);
+      final customPhone = find.byKey(const ValueKey('wallpaper-custom'));
+      expect(find.descendant(of: customPhone, matching: find.byType(BackdropClipView)), findsOneWidget);
+      expect(find.descendant(of: customPhone, matching: find.byType(Texture)), findsOneWidget);
+
+      // Pause playback and check full-screen preview explains why it stays on the first frame.
+      await flip(tester, 'wallpaper-play');
+      expect(find.descendant(of: customPhone, matching: find.byType(BackdropClipView)), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('wallpaper-preview')));
+      await settle(tester);
+      expect(find.text('预览 · 已暂停动态播放'), findsOneWidget);
     });
 
     testWidgets('a picture that can no longer be read: the phone says so, nothing breaks', (tester) async {

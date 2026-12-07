@@ -580,14 +580,15 @@ final class _ExportTree {
   }
 
   Map<String, Object?> _messageFields(StoredNode node) {
-    final result = _clone(node.original)..removeWhere((key, _) => _messageContainers.contains(key));
     final message = node.message;
-    result.addAll({
+    // Both public projections detach the assembled row at their boundary.
+    return {
+      for (final entry in node.original.entries)
+        if (!_messageContainers.contains(entry.key)) entry.key: entry.value,
       'name': message.speaker,
       'is_user': message.role == TavernRole.user,
       'is_system': message.hidden || message.role == TavernRole.system,
-    });
-    return result;
+    };
   }
 
   Map<String, Object?> _dates(StoredNode node) => {
@@ -920,7 +921,8 @@ final class _Variant {
         _error(file.document, number, 'Portable $key must be boolean.');
       }
     }
-    original = _clone(raw);
+    // Each swipe owns its top-level fields. StChatDocument freezes nested JSON.
+    original = Map.of(raw);
     if (!isSelected && own['message'] is Map<String, Object?>) {
       original.removeWhere((key, _) => !_messageContainers.contains(key));
       for (final entry in portable.entries) {

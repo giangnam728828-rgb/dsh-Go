@@ -95,7 +95,8 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   /// Which document the page is: one asked by a page since reloaded is not
   /// answered into the new one (its call ids start again).
   int _document = 0;
-  String? _rendered;
+  List<TavernCanvasEntry>? _rendered;
+  bool _rendering = false;
   Timer? _streamTimer;
   (String, String)? _streamSent;
   final _toasts = TavernToasts();
@@ -214,11 +215,13 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     final text = theme.colorScheme.onSurface;
     // Card scripts get their libraries first; the page waits for them (and
     // goes without, should they not load) — not when scripts do not run.
+    final String? jquery;
     final List<String> libraries;
     // And the card itself, for the scripts that ask about the character.
     final Map<String, Object?>? card;
     final character = widget.calls?.characterId();
     if (noScripts) {
+      jquery = null;
       libraries = const [];
       card = null;
     } else {
@@ -230,7 +233,8 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       final scripts = chat == null ? null : ref.read(tavernChatScriptsProvider((chat, character)));
       final data = character == null ? null : ref.read(tavernCardDataProvider(character));
       if (loaded.isLoading || spreset.isLoading || (scripts?.isLoading ?? false) || (data?.isLoading ?? false)) return;
-      libraries = [...?loaded.value, ?spreset.value];
+      jquery = loaded.value?.first;
+      libraries = [...?loaded.value?.skip(1), ?spreset.value];
       card = data?.value;
     }
     // The colours are set in place on the loaded page (_pushColors), never by
@@ -258,6 +262,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     _pageGone();
     _document++;
     _ready = false;
+    _rendering = false;
     _rendered = null;
     // The old page's script buttons go with it, now (a press could not reach
     // them); after this frame, as this can run while the chat page builds.
@@ -292,6 +297,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       ),
       noScripts: noScripts,
       offline: offline,
+      jquery: jquery,
       libraries: libraries,
       themeCss: themeCss,
       card: card,
@@ -498,15 +504,37 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     }
   }
 
-  /// The messages, when they differ from what the page shows.
-  void _render() {
+  /// The last successful draw is the base for the next patch. While the
+  /// bridge is busy, the widget holds the latest list we still need to send.
+  Future<void> _render() async {
     final controller = _controller;
-    if (!_ready || controller == null) return;
-    final json = tavernCanvasJson(widget.entries);
-    if (json == _rendered) return;
-    _rendered = json;
+    if (!_ready || controller == null || _rendering) return;
+    final entries = widget.entries;
+    final previous = _rendered;
+    final json = tavernCanvasUpdate(previous, entries);
+    if (json == null) return;
+    final document = _document;
+    _rendering = true;
     _streamSent = null;
-    unawaited(controller.runJavaScript('window.dsh&&dsh.render($json)').catchError((_) {}));
+    try {
+      final applied = await controller.runJavaScriptReturningResult(
+        '!!window.dsh&&dsh.page===$document&&(dsh.render($json),true)',
+      );
+      if (!mounted || document != _document) return;
+      _rendered = tavernCanvasAcknowledged(applied) ? entries : null;
+    } catch (_) {
+      if (!mounted || document != _document) return;
+      // The page may have applied part of a draw. Recover with a full list.
+      _rendered = null;
+    } finally {
+      if (mounted && document == _document) {
+        _rendering = false;
+        if (!identical(entries, widget.entries) || (previous != null && _rendered == null)) {
+          unawaited(_render());
+        }
+        if (widget.streaming.value != null) _onStream();
+      }
+    }
   }
 
   /// The reply being written, at most every 50 ms (as ST reflows it).

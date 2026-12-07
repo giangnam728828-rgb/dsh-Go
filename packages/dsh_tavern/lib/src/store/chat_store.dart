@@ -1029,7 +1029,7 @@ class ChatStore {
   TavernGroupChat? groupChat(String chatId) {
     _ensureOpen();
     final rows = _db.select(
-      '''SELECT g.*, c.character_id, char(1) || c.title AS title
+      '''SELECT g.*, char(1) || c.character_id AS character_id, char(1) || c.title AS title
       FROM group_chats g JOIN chats c ON c.id = g.chat_id WHERE g.chat_id = ?''',
       [chatId],
     );
@@ -1038,14 +1038,18 @@ class ChatStore {
     return TavernGroupChat(
       chatId: chatId,
       title: _unguardText(row['title'])!,
-      hostCharacterId: row['character_id'] as String,
+      hostCharacterId: _unguardText(row['character_id'])!,
       activation: TavernGroupActivation.values.byName(row['activation'] as String),
       maxSpeakersPerTurn: row['max_speakers'] as int,
       allowSelfResponses: row['allow_self_responses'] == 1,
       members: [
-        for (final member in _db.select('SELECT * FROM group_members WHERE chat_id = ? ORDER BY position', [chatId]))
+        for (final member in _db.select(
+          '''SELECT char(1) || character_id AS character_id, talkativeness, muted, model_role
+             FROM group_members WHERE chat_id = ? ORDER BY position''',
+          [chatId],
+        ))
           TavernGroupMember(
-            characterId: member['character_id'] as String,
+            characterId: _unguardText(member['character_id'])!,
             talkativeness: (member['talkativeness'] as num).toDouble(),
             muted: member['muted'] == 1,
             modelRole: TavernGroupModelRole.values.byName(member['model_role'] as String),
@@ -1056,8 +1060,10 @@ class ChatStore {
 
   void saveGroup(TavernGroupChat group) {
     transaction(() {
-      final chat = _chatRow(group.chatId);
-      if (chat['character_id'] != group.hostCharacterId) throw StateError('A group host cannot be rebound.');
+      final chat = _chatRow(group.chatId, columns: 'char(1) || c.character_id AS character_id');
+      if (_unguardText(chat['character_id']) != group.hostCharacterId) {
+        throw StateError('A group host cannot be rebound.');
+      }
       _db.execute(
         '''INSERT INTO group_chats (chat_id, activation, max_speakers, allow_self_responses)
         VALUES (?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET
@@ -1148,10 +1154,16 @@ class ChatStore {
   List<TavernChatSummary> listChats({String? characterId}) {
     _ensureOpen();
     final rows = _db.select(
-      '''SELECT c.id, c.character_id, char(1) || c.title AS title, c.updated_at,
+      '''SELECT char(1) || c.id AS id, char(1) || c.character_id AS character_id,
+                char(1) || c.title AS title, c.updated_at,
                 char(1) || COALESCE(n.stream_text, n.text) AS last_text, COALESCE(n.depth, 0) AS message_count,
-                EXISTS(SELECT 1 FROM group_chats g WHERE g.chat_id = c.id) AS is_group
+                CASE WHEN g.chat_id IS NOT NULL THEN (
+                  SELECT json_group_array(character_id) FROM (
+                    SELECT character_id FROM group_members WHERE chat_id = g.chat_id ORDER BY position
+                  )
+                ) END AS members
          FROM chats c LEFT JOIN nodes n ON n.id = c.current_leaf_id AND n.deleted_by IS NULL
+         LEFT JOIN group_chats g ON g.chat_id = c.id
          WHERE (? IS NULL OR c.character_id = ? OR EXISTS(
            SELECT 1 FROM group_members m WHERE m.chat_id = c.id AND m.character_id = ?))
          ORDER BY c.updated_at DESC, c.id''',
@@ -1160,16 +1172,16 @@ class ChatStore {
     return [
       for (final row in rows)
         TavernChatSummary(
-          id: row['id'] as String,
-          characterId: row['character_id'] as String,
+          id: _unguardText(row['id'])!,
+          characterId: _unguardText(row['character_id'])!,
           title: _unguardText(row['title'])!,
           updatedAt: _date(row['updated_at']),
           lastText: _unguardText(row['last_text']),
           messageCount: row['message_count'] as int,
-          kind: row['is_group'] == 1 ? TavernChatKind.group : TavernChatKind.single,
-          memberCharacterIds: row['is_group'] == 1
-              ? [for (final member in groupChat(row['id'] as String)!.members) member.characterId]
-              : const [],
+          kind: row['members'] == null ? TavernChatKind.single : TavernChatKind.group,
+          memberCharacterIds: row['members'] == null
+              ? const []
+              : (jsonDecode(row['members'] as String) as List).cast<String>(),
         ),
     ];
   }
@@ -1647,6 +1659,39 @@ ORDER BY n.seq
       ))
         _scriptNode(row),
     ];
+  }
+
+  /// Preload small visible swipe families within one captured projection batch.
+  /// Absent entries use [scriptChildren], including its fresh parent checks.
+  Map<String?, List<StoredNode>> preloadScriptChildren(String chatId, Iterable<StoredNode> path) {
+    const maxRows = 128;
+    final parents = <String?>{};
+    var count = 0;
+    for (final node in path) {
+      final message = node.message;
+      if (message.siblingCount <= 1 || !parents.add(message.parentId)) continue;
+      count += message.siblingCount;
+      if (count > maxRows) return const {};
+    }
+    if (parents.length < 2) return const {};
+    final values = List.filled(parents.length, '(?)').join(',');
+    final rows = _db.select(
+      '''WITH wanted(parent) AS (VALUES $values)
+      SELECT char(1) || wanted.parent AS family, $_scriptNodeColumns, $_siblingColumns
+      FROM wanted CROSS JOIN nodes n
+      WHERE n.chat_id = ? AND n.parent_id IS wanted.parent AND n.deleted_by IS NULL
+        AND (wanted.parent IS NULL OR EXISTS (
+          SELECT 1 FROM nodes p WHERE p.id = wanted.parent AND p.chat_id = n.chat_id AND p.deleted_by IS NULL
+        ))
+      ORDER BY n.seq LIMIT ${maxRows + 1}''',
+      [...parents, chatId],
+    );
+    if (rows.length > maxRows) return const {};
+    final families = <String?, List<StoredNode>>{};
+    for (final row in rows) {
+      (families[_unguardText(row['family'])] ??= []).add(_scriptNode(row));
+    }
+    return families;
   }
 
   List<StoredHistoryLink> historyLinksTo(String chatId, String? leafId) {
@@ -2490,7 +2535,7 @@ ORDER BY n.seq
     if (limit < 0) throw ArgumentError.value(limit, 'limit', 'Must be non-negative.');
     if (query.trim().isEmpty || limit == 0) return [];
     final rows = _db.select(
-      '''SELECT $_nodeColumns, $_siblingColumns FROM nodes_fts JOIN nodes n ON n.seq = nodes_fts.rowid
+      '''SELECT $_messageColumns, $_siblingColumns FROM nodes_fts JOIN nodes n ON n.seq = nodes_fts.rowid
          WHERE nodes_fts MATCH ? AND n.stream_text IS NULL AND n.deleted_by IS NULL AND (? IS NULL OR n.chat_id = ?) ORDER BY rank LIMIT ?''',
       [query, chatId, chatId, limit],
     );
@@ -2500,11 +2545,11 @@ ORDER BY n.seq
   /// Literal substring search over visible, finalized messages of one chat.
   /// SQLite's ASCII case folding applies; FTS syntax stays in [search].
   List<TavernMessage> searchChat(String chatId, String query, {int limit = 50}) {
-    _chatRow(chatId);
+    chatCharacterId(chatId);
     if (limit < 0) throw ArgumentError.value(limit, 'limit', 'Must be non-negative.');
     if (query.trim().isEmpty || limit == 0) return [];
     final rows = _db.select(
-      '''SELECT $_nodeColumns, $_siblingColumns FROM (
+      '''SELECT $_messageColumns, $_siblingColumns FROM (
       SELECT * FROM nodes n
       WHERE n.chat_id = ? AND n.deleted_by IS NULL AND n.stream_text IS NULL
         AND (instr(lower(n.text), lower(?)) > 0 OR instr(lower(n.speaker), lower(?)) > 0)
@@ -2584,7 +2629,11 @@ ORDER BY n.seq
   }
 
   void _activate(String chatId, String nodeId) {
-    final ancestors = _ancestorRows(chatId, nodeId);
+    final ancestors = _ancestorRows(
+      chatId,
+      nodeId,
+      columns: 'n.id, n.parent_id, char(1) || n.selected_child_id AS selected_child_id',
+    );
     // Validate only the path being selected. Stable UNION rows terminate even
     // for corrupt cycles; chat/visibility/parent checks reject stale remembered
     // edges instead of following them into an unrelated branch or chat.
@@ -2617,10 +2666,11 @@ ORDER BY n.seq
       leaf = next;
     }
     for (var index = 0; index + 1 < ancestors.length; index++) {
-      _db.execute('UPDATE nodes SET selected_child_id = ? WHERE id = ?', [
-        ancestors[index + 1]['id'],
-        ancestors[index]['id'],
-      ]);
+      final parent = ancestors[index];
+      final childId = ancestors[index + 1]['id'];
+      if (_unguardText(parent['selected_child_id']) != childId) {
+        _db.execute('UPDATE nodes SET selected_child_id = ? WHERE id = ?', [childId, parent['id']]);
+      }
     }
     _db.execute('UPDATE chats SET selected_root_id = ?, current_leaf_id = ? WHERE id = ?', [
       ancestors.first['id'],

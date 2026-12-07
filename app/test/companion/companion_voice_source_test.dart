@@ -379,6 +379,18 @@ void main() {
       expect(companionPersona(name: '  '), companionPersonaCore);
       expect(companionPersona(name: '小蓝'), startsWith('你是小蓝，一只'));
     });
+
+    test('tool-enabled chat remembers worthwhile details without waiting to be asked', () {
+      for (final custom in [null, '你是一只猫娘。']) {
+        final prompt = companionLightSystem(persona: companionPersona(custom: custom, tools: true));
+        expect(prompt, contains('主动用 remember'));
+        expect(prompt, contains('不用等对方说「记住」'));
+        expect(prompt, contains('事实、喜好、计划、心情'));
+        expect(prompt, contains('一起看屏'));
+        expect(prompt, contains('不重复建卡'));
+      }
+      expect(companionPersona(), isNot(contains('主动用 remember')));
+    });
   });
 
   group('speaker', () {
@@ -465,6 +477,55 @@ void main() {
       await until(() => folder.listSync().isEmpty);
     });
 
+    test('a cold phone fallback waits for startup without holding a stopped queue', () async {
+      final phoneReady = Completer<bool>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'ready' => phoneReady.future,
+          'speak' || 'play' => true,
+          _ => null,
+        };
+      });
+      final client = MockClient((request) async {
+        final text = (jsonDecode(request.body) as Map)['input'];
+        return text == '接着说。' ? http.Response.bytes(_wav(quiet: 0, loud: 40), 200) : http.Response('', 503);
+      });
+      final speaker = CompanionSpeaker(CompanionVoice(), () => client, () async => folder);
+      addTearDown(() {
+        if (!phoneReady.isCompleted) phoneReady.complete(false);
+        speaker.dispose();
+      });
+      final events = <CompanionVoiceEvent>[];
+      speaker.events.listen(events.add);
+      expect(await speaker.ready(const CompanionVoiceSettings(on: true, source: CompanionVoiceSource.openai)), isTrue);
+
+      speaker.speak('stopped', '停下这句。');
+      await until(() => speaker.lastError == 'HTTP 503');
+      speaker.stop();
+      speaker.speak('next', '接着说。');
+      await until(() => calls.any((c) => c.method == 'play' && (c.arguments as Map)['id'] == 'next'));
+      await native('done', 'next');
+
+      speaker.speak('fallback', '手机读这一句。');
+      await until(() => speaker.lastError == 'HTTP 503');
+      phoneReady.complete(true);
+      await until(
+        () =>
+            calls.any((c) => c.method == 'speak') ||
+            events.any((e) => e.id == 'fallback' && e.type == CompanionVoiceEventType.error),
+      );
+      expect(
+        [
+          for (final call in calls)
+            if (call.method == 'play' || call.method == 'speak')
+              (call.method, (call.arguments as Map)['id'], (call.arguments as Map)['text']),
+        ],
+        [('play', 'next', null), ('speak', 'fallback', '手机读这一句。')],
+      );
+      await native('done', 'fallback');
+    });
+
     test(
       "the phone's voice set without ready (chosen mid-call): the engine starts first; a refused line ends",
       () async {
@@ -492,8 +553,29 @@ void main() {
       },
     );
 
+    for (final character in ['か\u3099', '👩‍🔬', '🇸🇬', '。\uFE00']) {
+      test('system speech keeps a written character together at the input limit ($character)', () {
+        final prefix = '甲' * (3999 - String.fromCharCode(character.runes.first).length);
+        expect(companionSystemSpeechParts('$prefix$character后文'), [prefix, '$character后文']);
+      });
+    }
+
+    test('a decorated sentence stop stays on its spoken sentence', () {
+      expect(companionSystemSpeechParts('好。\uFE00过后还有', limit: 5), ['好。\uFE00', '过后还有']);
+    });
+
+    test('a single family emoji longer than one utterance preserves every scalar', () {
+      const text = '👩‍👩‍👧‍👦好';
+      final parts = companionSystemSpeechParts(text, limit: 5).toList();
+      expect(parts.join(), text);
+      for (final part in parts) {
+        expect(part.length, inInclusiveRange(1, 5));
+        expect(utf8.decode(utf8.encode(part)), part);
+      }
+    });
+
     test('one failed long fetch reads the whole line once, with its original progress and terminal ID', () async {
-      final long = '${'甲' * 119}🐳${'乙' * 4000}。';
+      final long = '${'甲' * 119}🐳${'乙' * 117}が${'乙' * 3900}。';
       final fetched = <String>[];
       final voice = CompanionVoice();
       final speaker = CompanionSpeaker(
@@ -531,6 +613,7 @@ void main() {
         expect(ids.add(id), isTrue);
         expect(text.length, inInclusiveRange(1, 3999));
         if (count == 1) expect(text, '甲' * 119);
+        if (count == 2) expect(text, '🐳${'乙' * 117}');
         await native('start', id);
         await native('range', id, start: 0, end: text.length);
         await until(() => events.any((e) => e.type == CompanionVoiceEventType.range && e.start == heard.length));

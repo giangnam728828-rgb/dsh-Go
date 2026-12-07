@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:ui' show Color;
 
 import 'tavern_components.dart';
+import 'tavern_font_styles.dart';
 import 'tavern_page_perf.dart';
 
 /// Where islands and 整页画布 are loaded from: their pages' origin, so a card's
@@ -87,10 +88,13 @@ String tavernPageColorsJs(Map<String, Color> colors) =>
 /// A fenced code block (up to three spaces in, as Markdown allows): its
 /// fence, its info string, its body. As CommonMark has it, the whole opening
 /// run is the fence, and it closes on a run of the same mark at least as long.
-final tavernFence = RegExp(
-  r'^[ ]{0,3}(`{3,}(?!`)|~{3,}(?!~))([^\n`]*)\n([\s\S]*?)\n?^[ ]{0,3}\1(?:(?<=`)`*|(?<=~)~*)[ \t]*$',
-  multiLine: true,
-);
+const _fenceOpen = r'^[ ]{0,3}(`{3,}(?!`)|~{3,}(?!~))([^\n`]*)';
+const _fenceClose = r'\n?^[ ]{0,3}\1(?:(?<=`)`*|(?<=~)~*)[ \t]*$';
+final tavernFence = RegExp('$_fenceOpen\n([\\s\\S]*?)$_fenceClose', multiLine: true);
+
+/// While a reply is being written its last fence may still be open. Match it
+/// through the end of the input so its body never goes through the prose path.
+final tavernStreamFence = RegExp('$_fenceOpen(?:\n|\$)([\\s\\S]*?)(?:$_fenceClose|(?![\\s\\S]))', multiLine: true);
 
 /// Whether a code block with [info] (its info string) and [body] is a page
 /// to show rather than code: an ```html block, or — whatever its language,
@@ -274,6 +278,8 @@ String tavernIslandDocument(
   bool lowPower = false,
   bool perf = false,
 }) {
+  final content = tavernIslandFontStyles(html, offline: offline);
+  final fonts = !offline && content != html;
   final preload = noScripts
       ? ''
       : [
@@ -310,10 +316,11 @@ p{margin:0 0 .6em;}
 ${lowPower ? tavernCalmCss : ''}
 </style></head>
 <body>$preload<div id="dsh-island">
-$html
+$content
 </div>
 <script nonce="$nonce">
 (function(){
+${fonts ? "$tavernFontStylesJs document.addEventListener('DOMContentLoaded',function(){dshLoadFontStyles(document,false);},{once:true});" : ''}
   var last=0;
   function report(){
     var h=Math.ceil(document.getElementById('dsh-island').getBoundingClientRect().height);
@@ -324,7 +331,7 @@ $html
   document.addEventListener('toggle',report,true);
   setTimeout(report,0);setTimeout(report,300);setTimeout(report,1200);
 })();
-</script>${lowPower ? '\n<script nonce="$nonce">(function(){$tavernCalmJs  dshCalm();window.addEventListener(\'load\',function(){dshCalm();});})();</script>' : ''}${perf ? '\n<script nonce="$nonce">(function(){$tavernPerfJs  dshPerf(function(o){TavernIsland.postMessage(JSON.stringify(o));},function(){return {};});})();</script>' : ''}</body></html>''';
+</script>${lowPower ? '\n<script nonce="$nonce">(function(){$tavernCalmJs  dshCalm();})();</script>' : ''}${perf ? '\n<script nonce="$nonce">(function(){$tavernPerfJs  dshPerf(function(o){TavernIsland.postMessage(JSON.stringify(o));},function(){return {};});})();</script>' : ''}</body></html>''';
 }
 
 /// An island's helpers over dshStory, as 酒馆助手's pages have them: its

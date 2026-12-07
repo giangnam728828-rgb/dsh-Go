@@ -14,10 +14,13 @@ import 'dart:ui' show Color;
 
 import 'package:dsh_tavern/dsh_tavern.dart' show PersonaSelection, TavernPersona;
 
+import 'tavern_canvas_frames.dart';
 import 'tavern_canvas_helpers.dart';
 import 'tavern_canvas_host.dart';
+import 'tavern_font_styles.dart';
 import 'tavern_card_scripts.dart' show tavernUsesMvu;
-import 'tavern_islands.dart' show tavernFence, tavernFenceIsHtml, tavernHtmlBlocks, tavernPageColors;
+import 'tavern_front_bounds.dart';
+import 'tavern_islands.dart' show tavernFence, tavernFenceIsHtml, tavernHtmlBlocks, tavernPageColors, tavernStreamFence;
 import 'tavern_page_perf.dart';
 
 /// One message on the canvas.
@@ -92,41 +95,61 @@ final class TavernCanvasLabels {
 /// `</script`, `<!--` or `<script` in a card's text can end or derail it.
 String _inScript(Object? value) => jsonEncode(value).replaceAll('<', r'\u003c');
 
-/// [entries] as our script's render() takes them.
-
+/// The full list sent when a page first draws its story.
 String tavernCanvasJson(List<TavernCanvasEntry> entries) => jsonEncode([for (final e in entries) e.toJson()]);
+
+/// Android WebView can return a JavaScript boolean as its JSON text.
+bool tavernCanvasAcknowledged(Object result) => result == true || result == 'true';
+
+/// Subsequent draws carry the positions that changed. A relocated entry can
+/// refer to its previous position even when its floor number also changed.
+String? tavernCanvasUpdate(List<TavernCanvasEntry>? previous, List<TavernCanvasEntry> entries) {
+  if (previous == null) return tavernCanvasJson(entries);
+  Map<String, int>? positions;
+  final changes = <List<Object>>[];
+  for (var i = 0; i < entries.length; i++) {
+    final e = entries[i];
+    int? from;
+    if (i < previous.length && previous[i].nodeId == e.nodeId) {
+      from = i;
+    } else if (i < previous.length || positions != null) {
+      positions ??= {for (var j = 0; j < previous.length; j++) previous[j].nodeId: j};
+      from = positions[e.nodeId];
+    }
+    final old = from == null ? null : previous[from];
+    if (old == null || old.html != e.html || old.name != e.name || old.isUser != e.isUser || old.isSystem != e.isSystem) {
+      changes.add([i, e.toJson()]);
+    } else if (from != i || old.mesid != e.mesid) {
+      changes.add([i, from!, e.mesid]);
+    }
+  }
+  if (changes.isEmpty && previous.length == entries.length) return null;
+  return jsonEncode({'length': entries.length, 'changes': changes});
+}
 
 String _escape(String text) =>
     text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
-final _tagOrText = RegExp(r'<[^<>]*>|[^<]+|<');
+final _inlineMarkup = RegExp(r'''`([^`\n]+)`|<(?:[^<>"']|"[^"]*"|'[^']*')*>''');
 
 /// What is said, as ST marks it: the quote marks kept, inside a <q>.
 final _said = RegExp('"[^"\\n]*"|\u201C[^\u201D\\n]*\u201D|\u00AB[^\u00BB\\n]*\u00BB|「[^」\\n]*」|『[^』\\n]*』|＂[^＂\\n]*＂');
 final _strong = RegExp(r'\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*');
 final _em = RegExp(r'(?<![*\w])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![*\w])');
 final _emUnderscore = RegExp(r'(?<![\w_])_(?![\s_])([^_\n]+?)(?<!\s)_(?![\w_])');
-final _code = RegExp(r'`([^`\n]+)`');
 
 /// Markdown's inline marks in [text], leaving HTML tags (and what their
 /// attributes say) as written.
 String _inline(String text) {
   final out = StringBuffer();
-  for (final m in _tagOrText.allMatches(text)) {
-    final piece = m[0]!;
-    if (piece.startsWith('<') && piece.length > 1) {
-      out.write(piece);
-      continue;
-    }
-    // Code first: nothing inside it is formatted.
-    var at = 0;
-    for (final c in _code.allMatches(piece)) {
-      out.write(_words(piece.substring(at, c.start)));
-      out.write('<code>${_escape(c[1]!)}</code>');
-      at = c.end;
-    }
-    out.write(_words(piece.substring(at)));
+  var at = 0;
+  for (final mark in _inlineMarkup.allMatches(text)) {
+    out.write(_words(text.substring(at, mark.start)));
+    final code = mark[1];
+    out.write(code == null ? mark[0]! : '<code>${_escape(code)}</code>');
+    at = mark.end;
   }
+  out.write(_words(text.substring(at)));
   return out.toString();
 }
 
@@ -143,14 +166,18 @@ final _blockTag = RegExp(
 final _heading = RegExp(r'^(#{1,6})\s+(.*)$');
 final _lang = RegExp(r'^[\w-]*');
 
+String _front(String html) => '<template data-dsh-front>${_escape(html)}</template>';
+
 /// A message's text as the canvas shows it: paragraphs with their line
 /// breaks, Markdown's emphasis, what is said in <q>, ```html blocks (and code
-/// blocks holding a whole page, [tavernFenceIsHtml]) and block HTML as
-/// written, other code blocks escaped.
-String tavernStoryHtml(String text) {
+/// blocks holding a whole page, [tavernFenceIsHtml]) kept inert for their
+/// own documents, ordinary block HTML as written, other code blocks escaped.
+/// While [streaming], a front-end block waits for the stored reply. Ordinary
+/// Markdown keeps updating.
+String tavernStoryHtml(String text, {bool streaming = false}) {
   final source = text.replaceAll('\r\n', '\n');
   final out = <String>[];
-  void prose(String segment) {
+  void blocks(String segment) {
     for (final block in tavernHtmlBlocks(segment)) {
       final trimmed = block.trim();
       if (trimmed.isEmpty) continue;
@@ -168,19 +195,44 @@ String tavernStoryHtml(String text) {
     }
   }
 
+  int prose(int start, int limit) {
+    final segment = source.substring(start, limit);
+    var pos = 0;
+    while (pos < segment.length) {
+      final offset = tavernFrontStart(segment, pos, documentsOnly: !streaming);
+      if (offset == null) break;
+      blocks(segment.substring(pos, offset));
+      final card = start + offset;
+      final end = tavernFrontEnd(source, card) ?? source.length;
+      if (!streaming) out.add(_front(source.substring(card, end).trim()));
+      pos = end - start;
+      if (pos >= segment.length) return end;
+    }
+    blocks(segment.substring(pos));
+    return limit;
+  }
+
   var at = 0;
-  for (final f in tavernFence.allMatches(source)) {
-    prose(source.substring(at, f.start));
+  final fence = streaming ? tavernStreamFence : tavernFence;
+  var fences = fence.allMatches(source).iterator;
+  while (fences.moveNext()) {
+    final f = fences.current;
+    at = prose(at, f.start);
+    if (at > f.start) {
+      // A fence-looking line was inside a raw page. Resume after that page.
+      fences = fence.allMatches(source, at).iterator;
+      continue;
+    }
     final lang = _lang.stringMatch(f[2]!.trim())!.toLowerCase();
     final body = f[3]!;
-    out.add(
-      tavernFenceIsHtml(f[2]!, body)
-          ? body
-          : '<pre><code${lang.isEmpty ? '' : ' class="language-$lang"'}>${_escape(body)}</code></pre>',
-    );
+    if (tavernFenceIsHtml(f[2]!, body)) {
+      if (!streaming) out.add(_front(body));
+    } else {
+      out.add('<pre><code${lang.isEmpty ? '' : ' class="language-$lang"'}>${_escape(body)}</code></pre>');
+    }
     at = f.end;
   }
-  prose(source.substring(at));
+  prose(at, source.length);
   return out.join('\n');
 }
 
@@ -257,6 +309,7 @@ String tavernCanvasDocument({
   bool noScripts = false,
   bool offline = false,
   List<String> libraries = const [],
+  String? jquery,
   String themeCss = '',
   Map<String, Object?>? card,
   String? characterId,
@@ -271,9 +324,16 @@ String tavernCanvasDocument({
   final mvu = !noScripts && tavernUsesMvu(card);
   // The libraries card scripts expect on the page (jQuery, lodash), ours and
   // so under the page's nonce; not there when card scripts do not run.
+  // Load jQuery's bundled CommonJS factory once. Each document then gets
+  // its own selectors, ready queue and event handlers without parsing it again.
+  final scripts = [
+    if (jquery != null)
+      'window.dshJQueryFor=(function(window,module){\n$jquery\nreturn module.exports;}).call({},undefined,{exports:{}});window.dshJQueryFor(window);',
+    ...libraries,
+  ];
   final preload = noScripts
       ? ''
-      : [for (final code in libraries) '<script nonce="$nonce">${code.replaceAll('</script', r'<\/script')}</script>']
+      : [for (final code in scripts) '<script nonce="$nonce">${code.replaceAll('</script', r'<\/script')}</script>']
             .join('\n');
   final policy = noScripts || offline
       ? [
@@ -281,6 +341,7 @@ String tavernCanvasDocument({
           if (offline) 'img-src data: blob:',
           if (offline) 'media-src data: blob:',
           if (offline) 'font-src data:',
+          if (offline) 'frame-src about:',
           if (offline) "style-src 'unsafe-inline' data:",
           // With scripts on, no nonce: next to one, 'unsafe-inline' counts for
           // nothing and a card's own scripts and handlers would be refused.
@@ -321,6 +382,7 @@ body{color:var(--dsh-text);font:var(--mainFontSize)/$lineHeight system-ui,-apple
 button,input,select,textarea{color-scheme:var(--dsh-scheme);}
 .mes_text img,.mes_text video,.mes_text svg{max-width:100%;height:auto;}
 .mes_text pre{white-space:pre-wrap;}
+iframe[data-dsh-message]{display:block;width:100%;border:0;}
 .mes[data-streaming] .mes_text>:last-child::after,.mes[data-streaming] .mes_text:empty::after{content:"\\25CF" / "";color:var(--dsh-muted);margin-left:3px;font-size:.6em;vertical-align:middle;}
 #dsh-live{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;}
 ${lowPower ? tavernCalmCss : ''}
@@ -344,7 +406,8 @@ $preload
   // which message it belongs to from the stack, however late it runs: in a
   // timer, a handler, after an await.
   var marks=[];
-  function mark(m){return marks.push(typeof WeakRef==='function'?new WeakRef(m):{deref:function(){return m;}})-1;}
+  function weakRow(m){return typeof WeakRef==='function'?new WeakRef(m):{deref:function(){return m;}};}
+  function mark(m){return marks.push(weakRow(m))-1;}
   function runIn(els){
     els.forEach(function(m){
       [].slice.call(m.querySelectorAll('script')).forEach(function(old){
@@ -359,24 +422,31 @@ $preload
           var gone=function(){s.remove();};
           if(old.hasAttribute('src')){s.async=false;s.onload=s.onerror=function(){gone();done();};old.parentNode.replaceChild(s,old);}
           else if((s.getAttribute('type')||'').trim().toLowerCase()==='module'){
-            s.text=withoutMvuImport(old.text)+'\\n//# sourceURL=dsh-mes-'+mark(m)+'.js';s.onload=s.onerror=gone;old.parentNode.replaceChild(s,old);done();
+            s.text=withoutMvuImport(old.text)+'\\n//# sourceURL=dsh-mes-'+mark(m)+'.js';s.async=false;
+            // Chromium fires load only for external scripts. A second ordered
+            // module releases the queue after this module (and its imports)
+            // has started evaluation or failed to load.
+            var end=document.createElement('script');end.type='module';end.async=false;
+            end.text="document.dispatchEvent(new Event('dsh-inline-module-end'))";
+            function finish(){document.removeEventListener('dsh-inline-module-end',finish);end.remove();gone();done();}
+            document.addEventListener('dsh-inline-module-end',finish);
+            end.onerror=finish;
+            old.parentNode.replaceChild(s,old);document.head.appendChild(end);
           }
           else{s.text=old.text+'\\n//# sourceURL=dsh-mes-'+mark(m)+'.js';old.parentNode.replaceChild(s,old);gone();done();}
         });});
       });
     });
-    // What the scripts drew, calmed too.
-    if(lowPower)running.then(function(){dshCalm();});
   }
 $tavernOffscreenJs
 $tavernScopeJs
   var sight=dshOffscreen();
   // 省电渲染: each newly drawn piece's styles calmed.
   var lowPower=$lowPower;
-${lowPower ? tavernCalmJs : ''}
+${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
   function nearBottom(){return window.innerHeight+window.scrollY>=document.body.scrollHeight-80;}
-  function toBottom(){window.scrollTo(0,document.body.scrollHeight);}
-  function sig(e){return JSON.stringify([e.name||'',!!e.user,!!e.system,e.html||'']);}
+  function toBottom(){window.scrollTo({top:document.body.scrollHeight,behavior:'instant'});streamY=window.scrollY;}
+  function sameMessage(a,b){return a===b||(a&&a.name===b.name&&a.user===b.user&&a.system===b.system&&a.html===b.html);}
   function mes(e){
     var m=document.createElement('div');
     m.className='mes';
@@ -398,7 +468,22 @@ ${lowPower ? tavernCalmJs : ''}
     block.appendChild(name);block.appendChild(text);m.appendChild(block);
     return m;
   }
-  var stream=null,writing=false;
+  var stream=null,writing=false,followStream=false,streamSize=null,streamY=0;
+  function streamScrolled(){
+    // A scroll event can arrive after another layout. A viewport still at
+    // the position we set is following even if the bottom has since moved.
+    if(window.scrollY===streamY)return;
+    streamY=window.scrollY;followStream=nearBottom();
+  }
+  // Resize notifications run after layout. Only a growing row that the
+  // reader is following moves the viewport; a stable preview does no work.
+  function followReply(){if(stream){streamScrolled();if(followStream)toBottom();}}
+  function clearStream(){
+    if(!stream)return;
+    if(streamSize)streamSize.disconnect();
+    window.removeEventListener('scroll',streamScrolled);
+    stream.remove();stream=null;
+  }
   // What a screen reader is told without moving there (#dsh-live): emptied
   // first, so the same words twice are said twice.
   function say(text){
@@ -426,6 +511,7 @@ ${lowPower ? tavernCalmJs : ''}
     return p;
   }
   window.dsh={
+    page:$page,
     call:function(method,params){return track(call(method,params));},
     answer:function(r){
       var c=r&&calls[r.id];if(!c)return;delete calls[r.id];
@@ -435,56 +521,75 @@ ${lowPower ? tavernCalmJs : ''}
       c.no(e);
     },
     render:function(list){
+      if(!Array.isArray(list)){
+        var patch=list;list=lastList.slice(0,patch.length);
+        patch.changes.forEach(function(change){
+          var e=change[1];
+          if(change.length===3){e=lastList[e];if(e.mesid!==change[2])e=Object.assign({},e,{mesid:change[2]});}
+          list[change[0]]=e;
+        });
+      }
       var stay=nearBottom()||!chat.firstChild;
-      if(stream){stream.remove();stream=null;}
+      clearStream();
       var replied=writing;writing=false;
       // A message drawn as it was is kept, not drawn again: its HTML (and
       // anything a card put in it) stays as it is.
-      var kept={},fresh=[];
-      for(var c=chat.firstElementChild;c;c=c.nextElementSibling){if(c.dataset.node)kept[c.dataset.node]=c;}
+      var kept=Object.create(null),fresh=[],wanted=new Map();
+      list.forEach(function(e){wanted.set(e.node,e);});
+      // Removing obsolete rows first leaves the surviving iframes connected.
+      for(var c=chat.firstElementChild,next;c;c=next){
+        next=c.nextElementSibling;
+        var e=wanted.get(c.dataset.node);
+        if(e&&sameMessage(c._dsh,e))kept[c.dataset.node]=c;
+        else{sight.unwatch(c);releaseFronts(c);c.remove();}
+      }
       for(var i=0;i<list.length;i++){
-        var e=list[i],key=sig(e),m=kept[e.node||''];
-        if(m&&m._dsh===key){delete kept[e.node];m.setAttribute('mesid',String(e.mesid));}
-        else{m=mes(e);m._dsh=key;fresh.push(m);}
+        var e=list[i],m=kept[e.node||''];
+        if(m){delete kept[e.node];number(m,e.mesid);}
+        else{m=mes(e);fresh.push(m);}
+        m._dsh=e;
         // Only the latest are always drawn; the rest while in sight.
         sight.watch(m,i>=list.length-$tavernCanvasTail);
         var at=chat.children[i];
-        if(at!==m)chat.insertBefore(m,at||null);
+        if(at!==m){
+          if(m.parentNode===chat&&chat.moveBefore)chat.moveBefore(m,at||null);
+          else chat.insertBefore(m,at||null);
+        }
       }
-      while(chat.children.length>list.length){sight.unwatch(chat.lastElementChild);chat.lastElementChild.remove();}
       fresh.forEach(dshScope);
-      if(lowPower)dshCalm();
       lastList=list;
       if(loaded)renumber();
-      // A newly drawn message's scripts run, once the page has the engine's
-      // snapshot for their getters (or has been told it cannot).
-      var scripted=fresh.filter(function(m){return m.querySelector('script');});
-      if(runScripts&&scripted.length){
-        // One the page's copy has not got yet (just written, its delivery
-        // still on the way) is read afresh first, so its scripts find it.
-        if(loaded&&scripted.some(function(m){return floorOf(m.dataset.node)<0;}))reload();
-        var go=function(){runIn(scripted);};dsh.scripts.ready().then(go,go);
-      }
       // A reply that was being written is in: said once, by who (a screen
       // reader goes to it from there), not read out as it was written.
       var last=chat.lastElementChild;
       if(replied&&last&&fresh.indexOf(last)>=0&&last.getAttribute('is_user')!=='true')say(fill(L.replied,'name',last.getAttribute('aria-label')||''));
       // The chat's scripts start once the story is drawn, its snapshot in.
       drawn=true;startScripts();
+      activateMessages(fresh,stay);
       if(stay)toBottom();
     },
     stream:function(name,html){
-      var stay=nearBottom();
-      if(html===null){if(stream){stream.remove();stream=null;}return;}
+      if(html===null){clearStream();return;}
       writing=true;
-      if(!stream){stream=mes({mesid:chat.children.length,node:'',name:name,html:'',user:false,system:false});stream.dataset.streaming='1';stream.setAttribute('aria-busy','true');chat.appendChild(stream);}
+      if(!stream){
+        streamY=window.scrollY;followStream=nearBottom();
+        stream=mes({mesid:chat.children.length,node:'',name:name,html:'',user:false,system:false});
+        stream._preview='';stream.dataset.streaming='1';stream.setAttribute('aria-busy','true');chat.appendChild(stream);
+        window.addEventListener('scroll',streamScrolled,{passive:true});
+        if(window.ResizeObserver){if(!streamSize)streamSize=new ResizeObserver(followReply);streamSize.observe(stream);}
+      }
       else if(stream.getAttribute('ch_name')!==(name||'')){stream.setAttribute('ch_name',name||'');stream.setAttribute('aria-label',name||'');stream.querySelector('.name_text').textContent=name||'';}
-      stream.querySelector('.mes_text').innerHTML=html;
-      dshScope(stream);
-      if(lowPower)dshCalm(stream);
-      if(stay)toBottom();
+      if(stream._preview!==html){
+        stream._preview=html;
+        stream.querySelector('.mes_text').innerHTML=html;
+      }
+      if(!streamSize&&followStream)requestAnimationFrame(followReply);
     }
   };
+$tavernFontStylesJs
+$tavernPrepareFontStylesJs
+  dsh.prepareFrontFonts=function(doc){dshPrepareFontStyles(doc,$offline);};
+  dsh.loadFrontFonts=function(doc){dshLoadFontStyles(doc,$offline);};
   // Card scripts' synchronous getters (酒馆助手's shape, P2 §4.3): a copy of
   // what the engine had at the snapshot, written through with dsh.call. A
   // write reads back at once, then settles to what the engine kept, or back
@@ -521,7 +626,11 @@ ${lowPower ? tavernCalmJs : ''}
     var m=s.id===undefined?null:msgs[s.id];
     return vars[s.key]={target:s.target||{scope:'message'},version:null,value:m&&m.data?m.data:{},seq:0};
   }
-  function getVariables(o){var e=kept(slot(o));return clone(e.pending!==undefined?e.pending:e.value);}
+  function getVariables(o){
+    var s=slot(o);
+    if(phaseView&&(s.id===phaseView.id||(s.key==='message'&&phaseView.id===msgs.length-1)))return clone(phaseView.data);
+    var e=kept(s);return clone(e.pending!==undefined?e.pending:e.value);
+  }
   function replaceVariables(variables,o){
     var e=kept(slot(o)),mine=++e.seq;
     e.pending=clone(variables)||{};
@@ -541,10 +650,13 @@ ${lowPower ? tavernCalmJs : ''}
   function setVar(v){
     var t=v.target||{};
     if(t.scope!=='message'){var k=varKey(t),e=vars[k]||(vars[k]={seq:0});e.target=t;e.version=v.version;e.value=v.value;return;}
-    var latest=vars.message;
-    if(latest&&latest.target&&sameRef(latest.target.messageRef,t.messageRef)){latest.version=v.version;latest.value=v.value;}
-    for(var i=0;i<msgs.length;i++)if(sameRef(msgs[i].ref,t.messageRef)){
+    for(var i=msgs.length-1;i>=0;i--)if(sameRef(msgs[i].ref,t.messageRef)){
       msgs[i].data=v.value;var at=vars['message:'+i];if(at){at.version=v.version;at.value=v.value;}
+      if(i===msgs.length-1){
+        var latest=vars.message||(vars.message={seq:0});
+        latest.target=t;latest.version=v.version;latest.value=v.value;
+      }
+      break;
     }
   }
   // A preset's SPreset function (packages/dsh_tavern/assets/
@@ -566,19 +678,36 @@ ${lowPower ? tavernCalmJs : ''}
     if(typeof d.seq!=='number'||d.seq<=lastSeq)return;
     lastSeq=d.seq;
     var x=d.delta;if(!x)return;
-    (x.variables||[]).forEach(setVar);
     // The engine's resources (books, presets, regexes…) changed, the path
     // or not.
     adoptResources(x.resourceRefs);
-    if(x.baseRevision===x.newRevision)return;
-    var moved=(x.removedRefs||[]).length||Object.keys(x.indexChanges||{}).length||x.baseRevision!==pathRev;
-    var up=x.upsertMessages||[];
-    for(var u=0;!moved&&u<up.length;u++){
-      var found=-1;for(var i=0;i<msgs.length;i++)if(sameRef(msgs[i].ref,up[u].ref))found=i;
-      if(found<0)moved=true;else msgs[found]=up[u];
+    if(x.baseRevision!==pathRev||(x.removedRefs||[]).length){reload();return;}
+    var up=x.upsertMessages||[],index=x.indexChanges||{},end=msgs.length;
+    // The engine emits upserts in floor order and indexes each appended floor.
+    // Existing floors may also change in this delivery (e.g. a swipe list).
+    for(var u=0;u<up.length;u++){
+      var m=up[u],id=m.messageId;
+      if(id<msgs.length&&sameRef(msgs[id].ref,m.ref))continue;
+      if(id!==end||!sameRef(index[id],m.ref)){reload();return;}
+      end++;
     }
-    if(moved){reload();return;}
+    if(Object.keys(index).length!==end-msgs.length){reload();return;}
+    // A pending write to the old latest still belongs to that ref.
+    if(end>msgs.length)delete vars.message;
+    up.forEach(function(m){
+      msgs[m.messageId]=m;
+      var at=vars['message:'+m.messageId];if(at)at.value=m.data||{};
+      if(m.messageId===end-1){
+        var latest=vars.message||(vars.message={seq:0,target:{scope:'message',messageRef:m.ref}});
+        latest.value=m.data||{};
+      }
+    });
+    (x.variables||[]).forEach(setVar);
     pathRev=x.newRevision;
+    if(up.length)renumber(up);
+    var touched=up.map(function(m){return m.ref;});
+    (x.variables||[]).forEach(function(v){if(v.target.scope==='message')touched.push(v.target.messageRef);});
+    if(touched.length)notifyDisplayedMvu(touched);
   }
   dsh.scripts={
     ready:function(){
@@ -592,7 +721,8 @@ ${lowPower ? tavernCalmJs : ''}
         adoptResources(s.resourceRefs,s.context);
         lastSeq=s.lastSeq||0;pathRev=s.pathRevision||null;loaded=true;
         renumber();
-        var waiting=held;held=[];waiting.forEach(apply);
+        var waiting=held;held=[];waiting.forEach(dsh.scripts.deliver);
+        if(loaded)notifyDisplayedMvu(null);
         // The library's presets, for getPreset by name, on the way.
         preloadPresets();
         // A held delivery that moved the path read the snapshot again: wait
@@ -629,7 +759,13 @@ ${lowPower ? tavernCalmJs : ''}
   // if the engine refused. The page leaves merge depth open; here objects
   // merge all the way down and arrays and other values are replaced whole.
   function plain(v){return v!==null&&typeof v==='object'&&!Array.isArray(v);}
-  function assignDeep(into,from){for(var k in from){if(plain(into[k])&&plain(from[k]))assignDeep(into[k],from[k]);else into[k]=clone(from[k]);}return into;}
+  function assignDeep(into,from){
+    Object.keys(from).forEach(function(k){
+      if(Object.prototype.hasOwnProperty.call(into,k)&&plain(into[k])&&plain(from[k]))assignDeep(into[k],from[k]);
+      else Object.defineProperty(into,k,{value:clone(from[k]),enumerable:true,writable:true,configurable:true});
+    });
+    return into;
+  }
   function insertDeep(into,from){for(var k in from){if(!(k in into))into[k]=clone(from[k]);else if(plain(into[k])&&plain(from[k]))insertDeep(into[k],from[k]);}return into;}
   function steps(path){
     var out=[];String(path).replace(/[^.[\\]]+|\\[(\\d+)\\]/g,function(m,i){out.push(i===undefined?m:Number(i));return m;});
@@ -691,10 +827,10 @@ ${lowPower ? tavernCalmJs : ''}
         var ss=x.swipes&&x.swipes.length?x.swipes:[{text:x.message,data:x.data,info:{}}];
         base.swipe_id=x.swipeId||0;
         base.swipes=ss.map(function(s){return s.text;});
-        base.swipes_data=ss.map(function(s){return s.data===undefined?{}:s.data;});
+        base.swipes_data=ss.map(function(s,j){return phaseView&&phaseView.id===id&&j===base.swipe_id?phaseView.data:(s.data===undefined?{}:s.data);});
         base.swipes_info=ss.map(function(s){return s.info||{};});
       }else{
-        base.message=x.message;base.data=x.data===undefined?{}:x.data;base.extra=x.extra||{};
+        base.message=x.message;base.data=phaseView&&phaseView.id===id?phaseView.data:(x.data===undefined?{}:x.data);base.extra=x.extra||{};
       }
       out.push(clone(base));
     }
@@ -719,10 +855,25 @@ ${lowPower ? tavernCalmJs : ''}
   // ST numbers .mes[mesid] by floor, and cards find a floor so: once this
   // page has the path, its messages carry their true floors (a long chat is
   // drawn from partway along).
-  function renumber(){
-    for(var c=chat.firstElementChild;c;c=c.nextElementSibling){
-      if(!c.dataset.node)continue;
-      var f=floorOf(c.dataset.node);if(f>=0)c.setAttribute('mesid',String(f));
+  function number(m,id){
+    if(m.getAttribute('mesid')===String(id))return;
+    m.setAttribute('mesid',String(id));
+    m.querySelectorAll('iframe[data-dsh-message]').forEach(function(frame){
+      frame.name='TH-message--'+id+'--'+frame.dataset.dshMessage;
+    });
+  }
+  function renumber(rows){
+    rows=rows||msgs;
+    var visible=new Map();
+    for(var c=chat.firstElementChild;c;c=c.nextElementSibling)if(c.dataset.node)visible.set(c.dataset.node,c);
+    function assign(ref,id){
+      var node=ref&&ref.nodeId,el=visible.get(node);
+      if(el){number(el,id);visible.delete(node);}
+    }
+    for(var i=0;i<rows.length&&visible.size;i++){
+      var m=rows[i],id=m.messageId===undefined?i:m.messageId;
+      assign(m.ref,id);
+      (m.swipes||[]).forEach(function(s){assign(s.ref,id);});
     }
   }
   // Displayed messages (酒馆助手's 渲染楼层 page).
@@ -748,23 +899,26 @@ ${lowPower ? tavernCalmJs : ''}
       if(!m)return Promise.resolve();
       for(var i=0;i<lastList.length;i++)if(lastList[i].node===m.dataset.node)e=lastList[i];
       if(!e)return Promise.resolve();
-      var fresh=mes(e);fresh._dsh=sig(e);fresh.className=m.className;fresh.setAttribute('mesid',m.getAttribute('mesid'));
+      var fresh=mes(e);fresh._dsh=e;fresh.className=m.className;fresh.setAttribute('mesid',m.getAttribute('mesid'));
       var target=\$mes&&(\$mes.jquery?\$mes[0]:\$mes);
       if(target&&target!==m){
         var t=target.classList&&target.classList.contains('mes_text')?target:target.querySelector&&target.querySelector('.mes_text');
         if(t){
+          var shown=chat.contains(t)?owner(t):null;
+          if(shown){sight.unwatch(shown);releaseFronts(shown);}
           t.innerHTML=fresh.querySelector('.mes_text').innerHTML;
           [].forEach.call(t.querySelectorAll('script'),function(x){if(!inert(x))x.remove();});
           dshScope(t);
+          if(shown)sight.watch(shown,shown._dshTail);
+          mountFronts(shown||m,t,false);
         }
         return Promise.resolve();
       }
+      releaseFronts(m);
       m.parentNode.replaceChild(fresh,m);
       sight.unwatch(m);fresh._dshIn=m._dshIn;sight.watch(fresh,m._dshTail);
       dshScope(fresh);
-      if(lowPower)dshCalm(fresh);
-      if(runScripts&&fresh.querySelector('script')){var go=function(){runIn([fresh]);};return dsh.scripts.ready().then(go,go);}
-      return Promise.resolve();
+      return activateMessages([fresh]);
     });
   }
   [['retrieveDisplayedMessage',retrieveDisplayedMessage],['renderOneMessage',renderOneMessage]].forEach(function(f){
@@ -896,7 +1050,11 @@ ${lowPower ? tavernCalmJs : ''}
     var p=personaFor(which===undefined?'current':String(which));
     return p&&personaAvatars[p.id]||null;
   }
-  Object.defineProperty(SillyTavern,'name1',{get:function(){return getCurrentPersonaName()||undefined;},enumerable:true});
+  Object.defineProperty(SillyTavern,'name1',{get:function(){
+    var name=getCurrentPersonaName();if(name)return name;
+    for(var i=msgs.length-1;i>=0;i--)if(msgs[i].role==='user'&&msgs[i].name)return msgs[i].name;
+    return 'User';
+  },enumerable:true});
   [['getPersonaNames',getPersonaNames],['getPersonaIds',getPersonaIds],['getCurrentPersonaName',getCurrentPersonaName],
    ['getCurrentPersonaId',getCurrentPersonaId],['getPersona',getPersona],
    ['getPersonaAvatarPath',getPersonaAvatarPath]].forEach(function(f){
@@ -1068,11 +1226,13 @@ ${lowPower ? tavernCalmJs : ''}
   }
   // Outside a message it throws, as the public page says.
   function getCurrentMessageId(){
-    var m=callerMessage(),id=m?floorOf(m.dataset.node):-1;
+    var m=activeFront?owner(activeFront):callerMessage();
+    var id=m&&m.isConnected?floorOf(m.dataset.node):-1;
     if(id<0)throw new Error('getCurrentMessageId: not called from a message on this page');
     return id;
   }
   function getIframeName(){
+    if(activeFront)return 'TH-message--'+getCurrentMessageId()+'--'+activeFront.dataset.dshMessage;
     var s=callerScript();
     return s?'TH-script--'+s.name+'--'+s.id:'TH-message--'+getCurrentMessageId()+'--0';
   }
@@ -1164,12 +1324,16 @@ ${lowPower ? tavernCalmJs : ''}
     var at=-1;for(var i=0;i<list.length;i++)if(list[i].fn===fn)at=i;
     if(at>=0&&!where)return {stop:function(){eventRemoveListener(n,fn);}};
     var h=at>=0?list.splice(at,1)[0]:{fn:fn,once:once,owner:listenerOwner()};
+    if(at<0&&k===endedMvu){
+      var row=h.owner==='page'?callerMessage():(typeof h.owner==='object'?owner(h.owner):null);
+      if(row){h.row=weakRow(row);h.data=displayedData(row);}
+    }
     if(where==='first')list.unshift(h);else list.push(h);
     return {stop:function(){eventRemoveListener(n,fn);}};
   }
   // Whose a listener is: a card script's (each its own frame there), or this
   // page's; clearing reaches only the caller's own, as one frame's would.
-  function listenerOwner(){var s=callerScript();return s?'script:'+s.key:'page';}
+  function listenerOwner(){if(activeFront)return activeFront;var s=callerScript();return s?'script:'+s.key:'page';}
   function others(h){return h.owner!==listenerOwner();}
   function eventOn(n,fn){return listen(n,fn,false);}
   function eventOnce(n,fn){return listen(n,fn,true);}
@@ -1179,12 +1343,74 @@ ${lowPower ? tavernCalmJs : ''}
   function eventClearEvent(n){var k=evName(n);on[k]=(on[k]||[]).filter(others);}
   function eventClearListener(fn){for(var k in on)on[k]=on[k].filter(function(h){return h.fn!==fn;});}
   function eventClearAll(){for(var k in on)on[k]=on[k].filter(others);}
-  function fire(k,args){
-    var hs=(on[k]||[]).slice();
-    on[k]=(on[k]||[]).filter(function(h){return !h.once;});
-    return Promise.all(hs.map(function(h){
-      return new Promise(function(ok){ok(h.fn.apply(null,args));}).then(function(){return null;},function(e){return e||new Error('failed');});
-    }));
+  var endedMvu='MAG_VARIABLE_UPDATE_ENDED',phaseView=null;
+  function displayedData(row){
+    var m=msgs[Number(row.getAttribute('mesid'))],node=row.dataset.node;
+    if(m&&m.ref.nodeId===node)return m.data||null;
+  }
+  // Engine data is JSON. Reordering object members does not change a value.
+  function sameData(a,b){
+    if(a===b)return true;
+    if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
+    var keys=Object.keys(a);
+    return keys.length===Object.keys(b).length&&keys.every(function(k){
+      return Object.prototype.hasOwnProperty.call(b,k)&&sameData(a[k],b[k]);
+    });
+  }
+  function invokeListener(h,args,view){
+    return new Promise(function(ok){
+      var outer=phaseView;
+      phaseView=view||null;
+      var input=view&&clone(view.data),result;
+      try{result=h.fn.apply(null,args);ok(result);}finally{
+        phaseView=outer;
+        if(view){
+          var wrote=!sameData(input,view.data);
+          var async=result&&typeof result.then==='function';
+          h.phase={seen:async&&!wrote?null:clone(view.data),reconcile:!wrote};
+        }
+      }
+    }).then(function(){return null;},function(e){return e||new Error('failed');});
+  }
+  // A committed change seen first (or differently) by this floor is delivered
+  // after its cache changed. A matching candidate already ran the same hook.
+  function notifyDisplayedMvu(touched){
+    var list=on[endedMvu];if(!list)return;
+    var changes=[];
+    on[endedMvu]=list.filter(function(h){
+      if(!h.row)return true;
+      var row=h.row.deref();if(!row||!row.isConnected)return false;
+      var m=msgs[Number(row.getAttribute('mesid'))];
+      if(!m||(touched&&!touched.some(function(ref){return sameRef(m.ref,ref);})))return true;
+      var next=displayedData(row),before=h.data,phase=h.phase;
+      if(next===undefined)return true;
+      h.data=next;delete h.phase;
+      var value=next||{},unchanged=sameData(value,before||{});
+      if(phase&&phase.seen&&sameData(value,phase.seen))return true;
+      if(unchanged&&!(phase&&phase.reconcile&&phase.seen))return true;
+      changes.push([h,next,before]);return !h.once;
+    });
+    changes.forEach(function(c){
+      invokeListener(c[0],[clone(c[1])||{},clone(c[2])||{}]).then(function(e){
+        if(e)reportIssues([{code:'hookFailure',message:String(e.message||e)}]);
+      });
+    });
+  }
+  function fire(k,args,delivery){
+    var list=on[k]||[],hits=[],keep=[];
+    list.forEach(function(h){
+      var view=null;
+      if(k===endedMvu&&h.row){
+        var row=h.row.deref();if(!row||!row.isConnected)return;
+        var id=Number(row.getAttribute('mesid')),m=msgs[id];
+        // Native hooks are broadcast: a previous floor can edit a new reply.
+        // Only the targeted floor reads this candidate as its own data.
+        if(m&&delivery&&sameRef(m.ref,delivery.nodeRef)&&row.dataset.node===m.ref.nodeId)view={id:id,data:args[0]};
+      }
+      hits.push([h,view]);if(!h.once)keep.push(h);
+    });
+    on[k]=keep;
+    return Promise.all(hits.map(function(hit){return invokeListener(hit[0],args,hit[1]);}));
   }
   function settle(){
     if(!inflight.length)return Promise.resolve();
@@ -1202,7 +1428,7 @@ ${lowPower ? tavernCalmJs : ''}
     // The engine's iframe-namespace events are 酒馆助手's own (js_…), never
     // ST's global GENERATION_STARTED / ENDED.
     var name=d.namespace==='iframe'?'js_'+String(d.name||'').toLowerCase():(d.name||'');
-    first.then(function(){watching.push(w);return fire(evName(name),d.args||[]);}).then(function(results){
+    first.then(function(){watching.push(w);return fire(evName(name),d.args||[],d);}).then(function(results){
       var at=watching.indexOf(w);if(at>=0)watching.splice(at,1);
       return settle().then(function(){return Promise.all(w.entries.map(function(e){return e.done;}));}).then(function(){
         var issues=results.filter(Boolean).map(function(e){return {code:'hookFailure',message:String(e&&e.message||e)};});
@@ -1398,25 +1624,28 @@ ${lowPower ? tavernCalmJs : ''}
   dsh.scripts.injectPrompts=injectPrompts;dsh.scripts.uninjectPrompts=uninjectPrompts;
   if(!window.injectPrompts)window.injectPrompts=injectPrompts;
   if(!window.uninjectPrompts)window.uninjectPrompts=uninjectPrompts;
-  var hold=null,from=null;
   function post(o){if(window.DshTavern){o.page=$page;DshTavern.postMessage(JSON.stringify(o));}}
   function owner(t){while(t&&t!==chat){if(t.classList&&t.classList.contains('mes'))return t;t=t.parentNode;}return null;}
-  chat.addEventListener('touchstart',function(ev){
-    var m=owner(ev.target);if(!m||!m.dataset.node)return;
-    from=ev.touches[0];
-    hold=setTimeout(function(){hold=null;post({type:'menu',node:m.dataset.node});},550);
-  },{passive:true});
-  function cancel(){if(hold){clearTimeout(hold);hold=null;}}
-  chat.addEventListener('touchmove',function(ev){
-    if(!from||!hold)return;var t=ev.touches[0];
-    if(Math.abs(t.clientX-from.clientX)+Math.abs(t.clientY-from.clientY)>10)cancel();
-  },{passive:true});
-  chat.addEventListener('touchend',cancel);
-  chat.addEventListener('touchcancel',cancel);
-  chat.addEventListener('contextmenu',function(ev){
-    var m=owner(ev.target);if(!m||!m.dataset.node)return;
-    if(String(window.getSelection())==='')ev.preventDefault();
-  });
+  function listenMenu(target,view,floor){
+    var hold=null,from=null;
+    target.addEventListener('touchstart',function(ev){
+      var m=floor(ev.target);if(!m||!m.dataset.node)return;
+      from=ev.touches[0];
+      hold=setTimeout(function(){hold=null;if(m.isConnected)post({type:'menu',node:m.dataset.node});},550);
+    },{passive:true});
+    function cancel(){if(hold){clearTimeout(hold);hold=null;}}
+    target.addEventListener('touchmove',function(ev){
+      if(!from||!hold)return;var t=ev.touches[0];
+      if(Math.abs(t.clientX-from.clientX)+Math.abs(t.clientY-from.clientY)>10)cancel();
+    },{passive:true});
+    target.addEventListener('touchend',cancel);
+    target.addEventListener('touchcancel',cancel);
+    target.addEventListener('contextmenu',function(ev){
+      var m=floor(ev.target);if(!m||!m.dataset.node)return;
+      if(String(view.getSelection())==='')ev.preventDefault();
+    });
+  }
+  listenMenu(chat,window,owner);
   // Component tags as Web Components: their own look in a shadow root, with
   // parts (::part(paper) …) and --dsh-* variables left for a card to restyle.
   var L=${_inScript(labels.toJson())};
@@ -1524,9 +1753,34 @@ ${lowPower ? tavernCalmJs : ''}
     dsh.scripts[f[0]]=f[1];if(!window[f[0]])window[f[0]]=f[1];
   });
 ${tavernCanvasHelpersJs(mvu: mvu)}
+$tavernCanvasFramesJs
 $tavernCanvasHostJs
+  function getAllVariables(){
+    var id=activeFront?getCurrentMessageId():getLastMessageId();
+    if(!activeFront){var m=callerMessage();if(m)id=floorOf(m.dataset.node);}
+    var all=getVariables({type:'global'});
+    assignDeep(all,getVariables({type:'character'}));
+    assignDeep(all,getVariables({type:'chat'}));
+    if(id>=0)assignDeep(all,getVariables({type:'message',message_id:id}));
+    return all;
+  }
+  share('getAllVariables',getAllVariables);
+  share('getContext',SillyTavern.getContext);
+  function shareNames(w){
+    ['name1','name2'].forEach(function(k){
+      Object.defineProperty(w,k,{configurable:true,get:function(){return SillyTavern[k];}});
+    });
+  }
+  shareNames(window);
+  window.TavernHelper={};
+  shared.forEach(function(k){if(Object.prototype.hasOwnProperty.call(dsh.scripts,k))window.TavernHelper[k]=window[k];});
   // MVU (when the card uses it) is on for this chat and Mvu shared before
   // any of them runs.
+  // Enabling MVU can adopt initial data and trigger another snapshot. Read
+  // the current ready promise after initialization, not the one it started from.
+  function messageReady(){
+    return mvuWanted&&started?started.then(function(){return dsh.scripts.ready();}):dsh.scripts.ready();
+  }
   function startScripts(){
     if(!runScripts||started||!drawn||!(scripts.length||mvuWanted))return;
     var go=function(){return mvuStart();};
@@ -1560,6 +1814,7 @@ $tavernCanvasHostJs
     frame.onload=function(){
       var w=frame.contentWindow;if(!w||frames[s.key]!==f)return;
       shared.forEach(function(k){if(window[k]!==undefined)w[k]=window[k];});
+      shareNames(w);w.TavernHelper=window.TavernHelper;
       own.then(function(){
         if(frames[s.key]!==f)return;
         var el=w.document.createElement('script');el.type='module';

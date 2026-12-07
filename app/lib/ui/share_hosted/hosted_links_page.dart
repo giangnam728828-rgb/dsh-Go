@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../share_hosted/hosted_client.dart' show HostedShareError;
 import '../../share_hosted/hosted_link.dart';
@@ -29,8 +30,9 @@ String linkExpiryText(DateTime? expiresAt, DateTime now) {
   final expires = expiresAt?.toLocal();
   if (expires == null) return appL10n.remoteHostedNeverExpires;
   if (!now.isBefore(expires)) return appL10n.remoteHostedExpired;
-  final today = DateTime(now.year, now.month, now.day);
-  final day = DateTime(expires.year, expires.month, expires.day);
+  // Compare calendar dates independently of daylight-saving day lengths.
+  final today = DateTime.utc(now.year, now.month, now.day);
+  final day = DateTime.utc(expires.year, expires.month, expires.day);
   final days = day.difference(today).inDays;
   if (days == 0) return appL10n.remoteHostedExpiresToday;
   if (days == 1) return appL10n.remoteHostedExpiresTomorrow;
@@ -98,6 +100,7 @@ class _HostedLinksPageState extends ConsumerState<HostedLinksPage> {
       ),
     );
     if (ok != true || !context.mounted) return;
+    Feel.thud();
     // Undo can come after the page closed: hold on to the notifier.
     final links = ref.read(hostedLinksProvider.notifier);
     final removed = await links.remove(link.id);

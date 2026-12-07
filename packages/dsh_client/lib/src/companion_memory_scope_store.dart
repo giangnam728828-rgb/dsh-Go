@@ -79,14 +79,12 @@ extension CompanionMemoryScopeStore on CompanionMemoryStore {
   }
 
   /// A presentation query is deliberately separate from the model's grant
-  /// path: hidden stories can still be recalled and forgotten in their domain.
+  /// path. The current character's shared moments remain editable here.
   List<MemoryRow> memoryPageCards({required String? characterId}) {
     _checkMemoryCharacter(characterId);
     return [
       for (final card in _memoryDomainCards(characterId))
-        if (card['collection'] != 'our_story' &&
-            card['status'] != 'withdrawn' &&
-            _memoryReferencesCurrent(card['id'] as String))
+        if (card['status'] != 'withdrawn' && _memoryReferencesCurrent(card['id'] as String))
           card,
     ];
   }
@@ -148,6 +146,213 @@ extension CompanionMemoryScopeStore on CompanionMemoryStore {
             'reason': 'reference_changed',
           },
     ];
+  }
+
+  /// The wording can retire with its source. The provider's physical charge belongs to the original batch.
+  void deferWordingUsage({
+    required String archiveId,
+    required String requestId,
+    required String batchId,
+    required String provider,
+    required String model,
+    required Map<String, Object?> usage,
+    int? observedSentAtMs,
+  }) {
+    _withScreenUsageJournal(create: true, (journal) {
+      journal.execute('''CREATE TABLE IF NOT EXISTS wording_receipts (
+        archive_id TEXT NOT NULL, request_id TEXT NOT NULL, batch_id TEXT NOT NULL, provider TEXT NOT NULL,
+        model TEXT NOT NULL, raw_usage TEXT NOT NULL, sent_at_ms INTEGER, checksum TEXT NOT NULL,
+        PRIMARY KEY(archive_id, request_id))''');
+      final fields = [archiveId, requestId, batchId, provider, model, jsonEncode(usage), observedSentAtMs];
+      journal.execute('INSERT OR IGNORE INTO wording_receipts VALUES(?,?,?,?,?,?,?,?)', [
+        ...fields,
+        _screenUsageChecksum(fields),
+      ]);
+    });
+  }
+
+  void _retryWordingUsage() {
+    _withScreenUsageJournal(create: false, (journal) {
+      if (journal.select("SELECT 1 FROM sqlite_master WHERE name='wording_receipts' AND type='table'").isEmpty) return;
+      final archiveId = archive['id'];
+      for (final entry in journal.select('SELECT * FROM wording_receipts WHERE archive_id=?', [archiveId])) {
+        final fields = [
+          for (final key in ['archive_id', 'request_id', 'batch_id', 'provider', 'model', 'raw_usage', 'sent_at_ms'])
+            entry[key],
+        ];
+        if (_screenUsageChecksum(fields) != entry['checksum']) continue;
+        final usage = jsonDecode(entry['raw_usage'] as String) as Map<String, Object?>;
+        final terminal = usage['terminal'];
+        if (terminal is! String || (usage['usage_semantics'] != null && usage['usage_semantics'] is! String)) continue;
+        _transaction(() {
+          final rows = _db.select(
+            "SELECT * FROM memory_requests WHERE id=? AND category='followup' AND batch_id=? AND provider=? AND model=?",
+            [entry['request_id'], entry['batch_id'], entry['provider'], entry['model']],
+          );
+          if (rows.isEmpty) return;
+          final row = rows.single;
+          if (row['state'] == 'released' || (row['sent_at_ms'] == null && row['uncertain_at_ms'] == null)) return;
+          if (row['raw_usage'] != null && row['raw_usage'] != entry['raw_usage']) return;
+          final interrupted =
+              row['state'] == 'interrupted' &&
+              (row['terminal'] == 'interrupted' || row['terminal'] == 'dispatch_unknown');
+          if (row['terminal'] != null && row['terminal'] != terminal && !interrupted) return;
+          _recordUsage(row, usage);
+          final sentAt = row['sent_at_ms'] ?? entry['sent_at_ms'];
+          if (sentAt != null && (row['terminal'] == null || interrupted)) {
+            _db.execute("UPDATE memory_requests SET sent_at_ms=?,state='finished',terminal=? WHERE id=?", [
+              sentAt,
+              terminal,
+              row['id'],
+            ]);
+          }
+        });
+        journal.execute('DELETE FROM wording_receipts WHERE archive_id=? AND request_id=? AND checksum=?', [
+          archiveId,
+          entry['request_id'],
+          entry['checksum'],
+        ]);
+      }
+    });
+  }
+
+  /// A recent episode or completed-day diary is an optional topic, never an
+  /// ask_later invitation. Like the fixed diary layer, use the last two
+  /// completed local dates. Nothing is queued or consumed by this read.
+  MemoryRow? nextMemoryInitiative({
+    required int nowMs,
+    required int offsetMinutes,
+    required String? characterId,
+    Set<String> excludedKeys = const {},
+  }) {
+    _checkMemoryCharacter(characterId);
+    final local = DateTime.fromMillisecondsSinceEpoch(nowMs + offsetMinutes * 60000, isUtc: true);
+    final today = DateTime.utc(local.year, local.month, local.day);
+    final first = today.subtract(const Duration(days: 2));
+    final cards =
+        _memoryDomainCards(
+          characterId,
+          where:
+              "AND c.status='current' AND t.mode='normal' AND "
+              "((c.collection='our_story' AND c.source_at_ms>=? AND c.source_at_ms<?) OR "
+              "(c.collection='diary' AND c.local_day>=? AND c.local_day<?))",
+          args: [
+            // Any recorded offset fits within a day. Check the exact source date below.
+            first.millisecondsSinceEpoch - const Duration(days: 1).inMilliseconds,
+            today.millisecondsSinceEpoch + const Duration(days: 1).inMilliseconds,
+            first.toIso8601String().substring(0, 10),
+            today.toIso8601String().substring(0, 10),
+          ],
+          includeEvidence: false,
+        )..sort((a, b) {
+          final time = (b['source_at_ms']! as int).compareTo(a['source_at_ms']! as int);
+          return time != 0 ? time : (a['id']! as String).compareTo(b['id']! as String);
+        });
+    for (final card in cards) {
+      if (!_memoryInitiativeEligible(card, nowMs)) continue;
+      final key = _memoryInitiativeKey(card, characterId);
+      if (excludedKeys.contains(key) || _memoryInitiativeSpent(key)) continue;
+      final window = _memoryInitiativeWindow(card, offsetMinutes);
+      if (nowMs < window.opens || nowMs >= window.expires) continue;
+      return {
+        'key': key,
+        'card_id': card['id'],
+        'card_rev': card['row_rev'],
+        'character_id': characterId,
+        'control_revision': archive['control_revision'],
+        'offset_minutes': offsetMinutes,
+        'opens_at_ms': window.opens,
+        'expires_at_ms': window.expires,
+      };
+    }
+    return null;
+  }
+
+  ({int opens, int expires}) _memoryInitiativeWindow(MemoryRow card, int offsetMinutes) {
+    final day = card['collection'] == 'diary'
+        ? DateTime.parse('${card['local_day']}T00:00:00Z').millisecondsSinceEpoch
+        : _memoryStoryLocalDay(card, offsetMinutes);
+    final midnight = day - offsetMinutes * 60000;
+    return (opens: midnight + 86400000, expires: midnight + 3 * 86400000);
+  }
+
+  int _memoryStoryLocalDay(MemoryRow card, int fallbackOffset) {
+    final at = card['source_at_ms']! as int;
+    // Only the source timestamp used by the stored card can supply its offset.
+    // An edit records its instant, but no new offset. Old cards without matching
+    // evidence and simultaneous sources with different offsets keep the caller's clock.
+    // Keep each lookup indexed by the preceding card or source, even after ANALYZE.
+    final matches = _db.select('''
+      WITH RECURSIVE proofs(id) AS (
+        VALUES(?) UNION SELECT r.parent_card_id FROM proofs p CROSS JOIN memory_card_references r ON r.card_id=p.id
+      )
+      SELECT DISTINCT CASE WHEN m.said_at_utc=? THEN m.offset_minutes END AS source_offset
+      FROM proofs p CROSS JOIN memory_card_sources s ON s.card_id=p.id
+      CROSS JOIN memory_messages m ON m.id=s.message_id AND m.source_rev=s.source_rev
+      WHERE COALESCE(m.edited_at_utc,m.said_at_utc)=?
+    ''', [card['id'], at, at]);
+    final offset = matches.length == 1 ? matches.single['source_offset'] as int? : null;
+    final local = DateTime.fromMillisecondsSinceEpoch(at + (offset ?? fallbackOffset) * 60000, isUtc: true);
+    return DateTime.utc(local.year, local.month, local.day).millisecondsSinceEpoch;
+  }
+
+  /// Read current wording for a captured topic. A shown receipt does not
+  /// invalidate its existing eight-second display; only selection/reservation
+  /// checks consumption. Correction, forgetting and role changes do fence it.
+  MemoryRow? memoryInitiativeCard(MemoryRow captured, {required int nowMs, required String? characterId, int? offsetMinutes}) {
+    _checkMemoryCharacter(characterId);
+    if (captured['character_id'] != characterId || captured['control_revision'] != archive['control_revision']) return null;
+    final changedOffset = offsetMinutes != null && offsetMinutes != captured['offset_minutes'];
+    if (!changedOffset && (nowMs < (captured['opens_at_ms']! as int) || nowMs >= (captured['expires_at_ms']! as int))) {
+      return null;
+    }
+    final cards = _memoryDomainCards(
+      characterId,
+      where: "AND c.id=? AND c.row_rev=? AND c.collection IN ('our_story','diary')",
+      args: [captured['card_id'], captured['card_rev']],
+      includeEvidence: false,
+    );
+    if (cards.isEmpty) return null;
+    final card = cards.single;
+    if (changedOffset) {
+      final window = _memoryInitiativeWindow(card, offsetMinutes);
+      if (nowMs < window.opens || nowMs >= window.expires) return null;
+    }
+    return _memoryInitiativeEligible(card, nowMs) && _memoryInitiativeKey(card, characterId) == captured['key']
+        ? card
+        : null;
+  }
+
+  bool isMemoryInitiativeCurrent(MemoryRow captured, {required int nowMs, required String? characterId, int? offsetMinutes}) =>
+      memoryInitiativeCard(captured, nowMs: nowMs, characterId: characterId, offsetMinutes: offsetMinutes) != null;
+
+  bool _memoryInitiativeEligible(MemoryRow card, int at) =>
+      card['status'] == 'current' &&
+      card['topic_mode'] == 'normal' &&
+      isMemoryContextEligible(card, nowMs: at) &&
+      _memoryReferencesCurrent(card['id']! as String);
+
+  // The existing spend ID carries a fixed-length, non-text topic identity.
+  // Diary organization may revise the same day repeatedly: one shown day per
+  // recipient stays spent. Stories may supply a new topic after a revision.
+  String _memoryInitiativeKey(MemoryRow card, String? characterId) => sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            characterId,
+            card['collection'],
+            if (card['collection'] == 'diary') card['local_day'] else ...[card['id'], card['row_rev']],
+          ]),
+        ),
+      )
+      .toString();
+
+  bool _memoryInitiativeSpent(String key) {
+    final prefix = 'memory:$key:';
+    return _db.select(
+      "SELECT 1 FROM memory_initiative_spends WHERE kind='signal' AND state!='released' AND substr(id,1,?)=? LIMIT 1",
+      [prefix.length, prefix],
+    ).isNotEmpty;
   }
 
   /// A failed candidate is skipped only for the caller's current opportunity;

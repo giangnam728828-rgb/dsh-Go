@@ -3,6 +3,62 @@ import 'package:sqlite3/sqlite3.dart';
 /// Reconstruct a real previous schema before exercising the production upgrade.
 /// Changing only user_version would leave new columns and hide migration bugs.
 void restoreOldMemorySchema(Database database, int version) {
+  if (version < 24 &&
+      database.select('PRAGMA table_info(memory_affinity_presentations)').any((row) => row['name'] == 'answer_from_seq')) {
+    database.execute('ALTER TABLE memory_affinity_presentations DROP COLUMN answer_from_seq');
+  }
+  if (version <= 23) {
+    database.execute('DROP INDEX IF EXISTS memory_agent_invitation_source');
+    database.execute('DROP INDEX IF EXISTS memory_agent_applied_invitation');
+    database.execute('DROP INDEX IF EXISTS memory_messages_screen_log');
+  }
+  if (version < 23) {
+    database.execute('DROP INDEX IF EXISTS memory_messages_recent_screen');
+    database.execute('DROP INDEX IF EXISTS memory_messages_screen_history');
+    if (database.select('PRAGMA table_info(memory_events)').any((row) => row['name'] == 'applied_extraction_turn')) {
+      database.execute('ALTER TABLE memory_events DROP COLUMN applied_extraction_turn');
+    }
+  }
+  if (version < 22) database.execute('DROP TABLE IF EXISTS memory_message_hosts');
+  if (version < 21) {
+    database.execute('DROP TABLE IF EXISTS memory_organize_clock');
+    database.execute('DROP INDEX IF EXISTS memory_organize_claim_clock');
+    database.execute('DROP INDEX IF EXISTS memory_organize_request_clock');
+  }
+  if (version < 20) {
+    final columns = database.select('PRAGMA table_info(memory_messages)').map((row) => row['name']).toSet();
+    for (final name in ['screen_saw', 'screen_app_label']) {
+      if (columns.contains(name)) database.execute('ALTER TABLE memory_messages DROP COLUMN $name');
+    }
+  }
+  if (version < 19 &&
+      database.select('PRAGMA table_info(memory_events)').any((row) => row['name'] == 'excluded_facts')) {
+    database.execute('ALTER TABLE memory_events DROP COLUMN excluded_facts');
+  }
+  if (version < 18 &&
+      database.select('PRAGMA table_info(memory_card_cleanup_sources)').any((row) => row['name'] == 'direct_source_rev')) {
+    database.execute('BEGIN');
+    try {
+      database.execute('''
+CREATE TABLE memory_card_cleanup_sources_v17 (
+  card_id TEXT NOT NULL REFERENCES memory_cards(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES memory_messages(id) ON DELETE CASCADE,
+  proof_withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(proof_withdrawn IN (0,1)),
+  PRIMARY KEY(card_id,message_id)
+);
+INSERT INTO memory_card_cleanup_sources_v17(card_id,message_id,proof_withdrawn)
+  SELECT card_id,message_id,proof_withdrawn FROM memory_card_cleanup_sources;
+DROP TABLE memory_card_cleanup_sources;
+ALTER TABLE memory_card_cleanup_sources_v17 RENAME TO memory_card_cleanup_sources;
+CREATE INDEX memory_cleanup_message ON memory_card_cleanup_sources(message_id);
+      ''');
+      database.execute('COMMIT');
+    } catch (_) {
+      // SQLite may already have rolled back (a full disk): keep the original error.
+      if (!database.autocommit) database.execute('ROLLBACK');
+      rethrow;
+    }
+  }
   if (version < 17) {
     // Rebuild both CHECK constraints and keep the v16 card dependents/triggers intact.
     final triggers = database.select("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='memory_cards'");
@@ -87,6 +143,7 @@ CREATE TABLE memory_agent_calls (
     ]) {
       database.execute('DROP INDEX $index');
     }
+    database.execute('DROP INDEX IF EXISTS memory_messages_screen_replay');
     // Drop the columns carrying CHECKs before their referenced collection.
     for (final column in ['day_zone_id', 'local_day', 'character_id', 'collection']) {
       database.execute('ALTER TABLE memory_cards DROP COLUMN $column');
