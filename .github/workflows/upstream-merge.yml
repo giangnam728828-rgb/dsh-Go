@@ -105,54 +105,17 @@ jobs:
                 git add -- "$f"
                 echo "take upstream golden: $f"
                 ;;
-              # main.dart：取上游新代码（含 deferred warmup 等），再补回 fork 的自动备份入口。
+              # main.dart：取上游新代码，再补回 fork 的自动备份入口（脚本 base64 内联，避免破坏 YAML 缩进）。
               app/lib/main.dart)
                 git checkout --theirs -- "$f"
-                python3 - "$f" <<'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-s = s.replace("import 'app.dart';", "import 'app.dart';\nimport 'backup/auto_backup.dart';", 1)
-s = s.replace(
-    "  runApp(const ProviderScope(child: DshApp()));\n",
-    "  runApp(const ProviderScope(child: DshApp()));\n"
-    "  // Backup: once per launch, only while the engine is idle.\n"
-    "  unawaited(const AutoBackup().runIfDue());\n",
-    1,
-)
-open(p, 'w').write(s)
-PYEOF
+                echo aW1wb3J0IHN5cwpwID0gc3lzLmFyZ3ZbMV0KcyA9IG9wZW4ocCkucmVhZCgpCnMgPSBzLnJlcGxhY2UoImltcG9ydCAnYXBwLmRhcnQnOyIsICJpbXBvcnQgJ2FwcC5kYXJ0JztcbmltcG9ydCAnYmFja3VwL2F1dG9fYmFja3VwLmRhcnQnOyIsIDEpCnMgPSBzLnJlcGxhY2UoCiAgICAiICBydW5BcHAoY29uc3QgUHJvdmlkZXJTY29wZShjaGlsZDogRHNoQXBwKCkpKTtcbiIsCiAgICAiICBydW5BcHAoY29uc3QgUHJvdmlkZXJTY29wZShjaGlsZDogRHNoQXBwKCkpKTtcbiIKICAgICIgIC8vIEJhY2t1cDogb25jZSBwZXIgbGF1bmNoLCBvbmx5IHdoaWxlIHRoZSBlbmdpbmUgaXMgaWRsZS5cbiIKICAgICIgIHVuYXdhaXRlZChjb25zdCBBdXRvQmFja3VwKCkucnVuSWZEdWUoKSk7XG4iLAogICAgMSwKKQpvcGVuKHAsICd3Jykud3JpdGUocykK | base64 -d | python3 - "$f"
                 git add -- "$f"
                 echo "take upstream + re-inject backup entry: $f"
                 ;;
-              # 设置页：取上游新代码（slim mode / 鲸鱼岛 / 字号控件等），删掉上游本地的
-              # SettingsHues 定义（fork 已移到 settings_widgets.dart，两边都 import 了它），
-              # 再补回 fork 的「备份与恢复」入口。
+              # 设置页：取上游新代码，删掉上游本地 SettingsHues 定义（fork 已移到 settings_widgets.dart），再补回备份入口。
               app/lib/ui/settings/settings_screen.dart)
                 git checkout --theirs -- "$f"
-                python3 - "$f" <<'PYEOF'
-import sys, re
-p = sys.argv[1]
-s = open(p).read()
-# fork 把 SettingsHues 移到了 settings_widgets.dart；此处删掉上游的重复定义。
-s = re.sub(r"\n/// One hue per group on the hub: rows of a group share it\.\nabstract final class SettingsHues \{[^}]*\}\n", "\n", s, count=1)
-s = s.replace("import 'background_guide_page.dart';", "import 'background_guide_page.dart';\nimport 'backup_page.dart';", 1)
-priv = """            SettingsTile(
-              icon: AppIcons.privacy,
-              tint: SettingsHues.general,
-              spot: SettingsIndex.entry(SettingsPageId.privacy),
-              onTap: () => _push(context, const PrivacyPage()),
-            ),"""
-assert priv in s, "privacy tile anchor missing"
-s = s.replace(priv, priv + """
-            SettingsTile(
-              icon: AppIcons.archive,
-              tint: SettingsHues.general,
-              spot: SettingsIndex.entry(SettingsPageId.backup),
-              onTap: () => _push(context, const BackupPage()),
-            ),""", 1)
-open(p, 'w').write(s)
-PYEOF
+                echo aW1wb3J0IHN5cywgcmUKcCA9IHN5cy5hcmd2WzFdCnMgPSBvcGVuKHApLnJlYWQoKQpzID0gcmUuc3ViKHIiXG4vLy8gT25lIGh1ZSBwZXIgZ3JvdXAgb24gdGhlIGh1Yjogcm93cyBvZiBhIGdyb3VwIHNoYXJlIGl0XC5cbmFic3RyYWN0IGZpbmFsIGNsYXNzIFNldHRpbmdzSHVlcyBce1tefV0qXH1cbiIsICJcbiIsIHMsIGNvdW50PTEpCnMgPSBzLnJlcGxhY2UoImltcG9ydCAnYmFja2dyb3VuZF9ndWlkZV9wYWdlLmRhcnQnOyIsICJpbXBvcnQgJ2JhY2tncm91bmRfZ3VpZGVfcGFnZS5kYXJ0JztcbmltcG9ydCAnYmFja3VwX3BhZ2UuZGFydCc7IiwgMSkKcHJpdiA9ICIiIiAgICAgICAgICAgIFNldHRpbmdzVGlsZSgKICAgICAgICAgICAgICBpY29uOiBBcHBJY29ucy5wcml2YWN5LAogICAgICAgICAgICAgIHRpbnQ6IFNldHRpbmdzSHVlcy5nZW5lcmFsLAogICAgICAgICAgICAgIHNwb3Q6IFNldHRpbmdzSW5kZXguZW50cnkoU2V0dGluZ3NQYWdlSWQucHJpdmFjeSksCiAgICAgICAgICAgICAgb25UYXA6ICgpID0+IF9wdXNoKGNvbnRleHQsIGNvbnN0IFByaXZhY3lQYWdlKCkpLAogICAgICAgICAgICApLCIiIgphc3NlcnQgcHJpdiBpbiBzLCAicHJpdmFjeSB0aWxlIGFuY2hvciBtaXNzaW5nIgpzID0gcy5yZXBsYWNlKHByaXYsIHByaXYgKyAiIiIKICAgICAgICAgICAgU2V0dGluZ3NUaWxlKAogICAgICAgICAgICAgIGljb246IEFwcEljb25zLmFyY2hpdmUsCiAgICAgICAgICAgICAgdGludDogU2V0dGluZ3NIdWVzLmdlbmVyYWwsCiAgICAgICAgICAgICAgc3BvdDogU2V0dGluZ3NJbmRleC5lbnRyeShTZXR0aW5nc1BhZ2VJZC5iYWNrdXApLAogICAgICAgICAgICAgIG9uVGFwOiAoKSA9PiBfcHVzaChjb250ZXh0LCBjb25zdCBCYWNrdXBQYWdlKCkpLAogICAgICAgICAgICApLCIiIiwgMSkKb3BlbihwLCAndycpLndyaXRlKHMpCg== | base64 -d | python3 - "$f"
                 git add -- "$f"
                 echo "take upstream + re-inject backup entry: $f"
                 ;;
