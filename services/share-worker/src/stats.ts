@@ -1,5 +1,5 @@
 // Counting downloads and update checks without keeping anyone's IP
-// (docs/design/share-links.md §15). Everything goes to Workers Analytics
+// (docs/design/sharing.md). Everything goes to Workers Analytics
 // Engine; it is read only through scripts/stats.sh with an API token, never
 // through a public endpoint.
 //
@@ -19,6 +19,7 @@
 // any failure just means a point isn't written. Without a dataset bound
 // (Analytics Engine not enabled) nothing is counted and no salt is made.
 
+import { failureCategory } from './api';
 import type { Env } from './env';
 import { clientKey } from './limits';
 import { countryOf } from './routes';
@@ -77,6 +78,14 @@ interface Salt {
   salt: string;
 }
 
+// An older deployment sees no `day` on the marker and can immediately mint
+// its own current-day salt after rollback.
+type StoredSalt = Salt | { minDay: string };
+
+function saltDay(stored: StoredSalt): string {
+  return 'minDay' in stored ? stored.minDay : stored.day;
+}
+
 /** One object (named "salt") holds today's random salt; an alarm deletes it
  *  once the day is over, so yesterday's codes can't be recomputed. */
 export class StatsSalt {
@@ -88,8 +97,10 @@ export class StatsSalt {
     // The saved day and its expiry must agree even when storage I/O crosses midnight.
     const now = this.now();
     const day = statsDay(now);
-    let stored = await this.state.storage.get<Salt>('salt');
-    if (!stored || stored.day !== day) {
+    let stored = await this.state.storage.get<StoredSalt>('salt');
+    const floor = stored && saltDay(stored);
+    const active = stored && 'salt' in stored;
+    if (!floor || floor < day || (floor === day && !active)) {
       stored = { day, salt: base64url(crypto.getRandomValues(new Uint8Array(32))) };
       await this.state.storage.put('salt', stored);
       await this.state.storage.setAlarm(nextDayStart(now));
@@ -98,12 +109,14 @@ export class StatsSalt {
   }
 
   async alarm(): Promise<void> {
-    const stored = await this.state.storage.get<Salt>('salt');
-    if (stored && stored.day === statsDay(this.now())) {
-      await this.state.storage.setAlarm(nextDayStart(this.now()));
+    const stored = await this.state.storage.get<StoredSalt>('salt');
+    if (!stored) return;
+    const day = statsDay(this.now());
+    if (saltDay(stored) >= day) {
+      if ('salt' in stored) await this.state.storage.setAlarm(Date.parse(stored.day) + DAY_MS - OFFSET_MS);
       return;
     }
-    await this.state.storage.deleteAll();
+    await this.state.storage.put('salt', { minDay: day });
   }
 }
 
@@ -136,13 +149,18 @@ async function todaysKey(env: Env, now: number): Promise<CryptoKey | null> {
 }
 
 async function readDailyKey(namespace: DurableObjectNamespace, day: string): Promise<CryptoKey | null> {
+  let stage = 'fetch';
   try {
     const stub = namespace.get(namespace.idFromName('salt'));
     const res = await stub.fetch('https://stats-salt/');
+    stage = 'decode';
     const got = (await res.json()) as Salt;
     if (got.day !== day || typeof got.salt !== 'string' || got.salt.length < 32) return null;
+    stage = 'import';
     return await crypto.subtle.importKey('raw', encoder.encode(got.salt), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  } catch {
+  } catch (cause) {
+    // Never include the salt, response body or exception text in diagnostics.
+    console.error('stats salt read failed', { stage, category: failureCategory(cause) });
     return null;
   }
 }

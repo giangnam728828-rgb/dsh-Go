@@ -3,6 +3,7 @@
 
 import 'package:flutter/material.dart';
 
+import '../../feel/feel.dart';
 import '../theme/theme.dart';
 import 'pressable.dart';
 import 'status_dot.dart';
@@ -12,69 +13,14 @@ export 'status_dot.dart' show StatusTone, StatusDot;
 
 /// [StatusDot] 的渐变版:换状态时颜色在 [AppMotion.standard] 内平滑过渡,
 /// [StatusTone.busy] 时同样缓慢呼吸。系统关闭动画时直接换色、不呼吸。
-class AnimatedStatusDot extends StatefulWidget {
+class AnimatedStatusDot extends StatelessWidget {
   const AnimatedStatusDot({super.key, required this.tone, this.size = 8});
 
   final StatusTone tone;
   final double size;
 
   @override
-  State<AnimatedStatusDot> createState() => _AnimatedStatusDotState();
-}
-
-class _AnimatedStatusDotState extends State<AnimatedStatusDot> with SingleTickerProviderStateMixin {
-  late final AnimationController _pulse = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1200),
-  );
-
-  late final Animation<double> _opacity = _pulse.drive(
-    Tween(begin: 1.0, end: 0.35).chain(CurveTween(curve: AppMotion.std)),
-  );
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _sync();
-  }
-
-  @override
-  void didUpdateWidget(AnimatedStatusDot oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _sync();
-  }
-
-  void _sync() {
-    if (widget.tone == StatusTone.busy && !AppMotion.reduced(context)) {
-      if (!_pulse.isAnimating) _pulse.repeat(reverse: true);
-    } else {
-      _pulse
-        ..stop()
-        ..value = 0;
-    }
-  }
-
-  @override
-  void dispose() {
-    _pulse.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: _opacity,
-      child: TweenAnimationBuilder<Color?>(
-        tween: ColorTween(end: StatusDot.colorFor(context, widget.tone)),
-        duration: AppMotion.of(context, AppMotion.standard),
-        curve: AppMotion.std,
-        builder: (context, color, _) => DecoratedBox(
-          decoration: ShapeDecoration(color: color, shape: const CircleBorder()),
-          child: SizedBox.square(dimension: widget.size),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => StatusDot(tone: tone, size: size, animateColor: true);
 }
 
 /// 带色点的小胶囊:`( ● 运行中 )`。
@@ -157,21 +103,23 @@ class StatusChip extends StatelessWidget {
         ],
       ),
     );
-    if (onTap != null) {
+    // Touch and screen reader alike.
+    final tap = feelTap(onTap);
+    if (tap != null) {
       chip = Pressable(
         behavior: HitTestBehavior.translucent,
         child: Material(
           type: MaterialType.transparency,
           shape: const StadiumBorder(),
           clipBehavior: Clip.antiAlias,
-          child: InkWell(onTap: onTap, child: chip),
+          child: InkWell(onTap: tap, child: chip),
         ),
       );
     }
     return Semantics(
       container: true,
-      button: onTap != null,
-      onTap: onTap,
+      button: tap != null,
+      onTap: tap,
       label: label,
       excludeSemantics: true,
       child: chip,

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:test/test.dart';
@@ -113,6 +115,8 @@ void main() {
     addTearDown(client.close);
     expect(client.mux.generation!.clientId, 'memory-1');
     expect((await client.listSessions()).single.sessionId, 's1');
+    expect((await client.listSessionsFor(SessionArchiveFilter.active)).single.sessionId, 's1');
+    expect((await client.listSessionsFor(SessionArchiveFilter.archived)).single.sessionId, 's1');
     expect(() => client.connection, throwsStateError);
     await expectLater(client.rpc.call('bad endpoint'), throwsArgumentError);
   });
@@ -196,6 +200,155 @@ void main() {
     duplex.endUplink();
     await _eventually(() => carrier.links.single.uplinked.length == 2);
     await duplex.cancel();
+  });
+
+  final mcpWatches = <String, ({Object snapshot, Stream<Object?> Function(DshClient) watch})>{
+    'mcpManager/watch': (snapshot: <Object?>[], watch: (client) => client.watchMcpServers()),
+    'connectors/watchServers': (
+      snapshot: <String, Object?>{'available': false},
+      watch: (client) => client.watchCustomMcpServers(),
+    ),
+    'connectorAccounts/watch': (
+      snapshot: <String, Object?>{'accounts': <Object?>[]},
+      watch: (client) => client.watchConnectorAccounts(),
+    ),
+  };
+  for (final entry in mcpWatches.entries) {
+    for (final afterSnapshot in [false, true]) {
+      test('${entry.key} cancels while idle ${afterSnapshot ? 'after' : 'before'} its first snapshot', () async {
+        final carrier = _MemoryCarrier();
+        final opened = Completer<String>(), first = Completer<void>();
+        carrier.onOpen = (link, id, endpoint, payload) {
+          expect(endpoint, entry.key);
+          opened.complete(id);
+        };
+        final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+        addTearDown(client.close);
+        var received = 0;
+        final subscription = entry.value.watch(client).listen((value) {
+          received++;
+          if (!first.isCompleted) first.complete();
+        });
+        final id = await opened.future;
+        final link = carrier.links.single;
+        if (afterSnapshot) {
+          link.item(id, entry.value.snapshot);
+          await first.future;
+        }
+        // Let the generator return from yield and wait for the next item.
+        await Future<void>.delayed(Duration.zero);
+        final cancellation = subscription.cancel();
+        var finished = false;
+        unawaited(cancellation.then((_) => finished = true));
+        await Future<void>.delayed(Duration.zero);
+        final cancelledWhileIdle = link.cancelled.contains(id);
+        final finishedWhileIdle = finished;
+        // The failing implementation still needs an item to leave its await.
+        // Release it before asserting so a regression never strands teardown.
+        if (!cancelledWhileIdle) link.item(id, entry.value.snapshot);
+        await cancellation.timeout(const Duration(seconds: 2));
+        expect(cancelledWhileIdle, isTrue, reason: 'cancellation must not need another Host snapshot');
+        expect(finishedWhileIdle, isTrue);
+        expect(link.cancelled, [id]);
+        expect(received, afterSnapshot ? 1 : 0, reason: 'late items cannot escape cancellation');
+      });
+    }
+  }
+
+  test('MCP one-shot listing closes its initial watch', () async {
+    final carrier = _MemoryCarrier();
+    String? opened;
+    carrier.onOpen = (link, id, endpoint, payload) {
+      opened = id;
+      link.item(id, <Object?>[]);
+    };
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    expect(await client.listMcpServers(), isEmpty);
+    expect(carrier.links.single.cancelled, [opened]);
+  });
+
+  test('MCP pause does not postpone cancellation until another item', () async {
+    final carrier = _MemoryCarrier();
+    final opened = Completer<String>();
+    carrier.onOpen = (link, id, endpoint, payload) => opened.complete(id);
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    final subscription = client.watchMcpServers().listen((_) => fail('no snapshot was sent'));
+    final id = await opened.future;
+    subscription.pause();
+    final cancellation = subscription.cancel();
+    await Future<void>.delayed(Duration.zero);
+    final cancelledWhilePaused = carrier.links.single.cancelled.contains(id);
+    if (!cancelledWhilePaused) carrier.links.single.item(id, <Object?>[]);
+    await cancellation.timeout(const Duration(seconds: 2));
+    expect(cancelledWhilePaused, isTrue);
+    expect(carrier.links.single.cancelled, [id]);
+  });
+
+  test('MCP missing exports, remote failures and malformed snapshots remain distinct', () async {
+    final carrier = _MemoryCarrier();
+    var code = 'gateway/invocation-unavailable';
+    String? missingEndpoint;
+    var malformed = false;
+    carrier.onOpen = (link, id, endpoint, payload) {
+      if (malformed) {
+        link.item(id, 'not a server list');
+      } else {
+        link.onFrame({
+          'type': 'error',
+          'streamId': id,
+          'error': {
+            'code': code,
+            'message': 'synthetic failure',
+            'details': {'endpoint': missingEndpoint ?? endpoint},
+          },
+        });
+      }
+    };
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    expect(await client.listMcpServers(), isNull);
+    missingEndpoint = 'unrelated/endpoint';
+    await expectLater(client.listMcpServers(), throwsA(isA<DshRemoteException>()));
+    code = 'gateway/service-unavailable';
+    await expectLater(
+      client.listMcpServers(),
+      throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', code)),
+    );
+    malformed = true;
+    await expectLater(client.listMcpServers(), throwsFormatException);
+    expect(carrier.links.single.cancelled, hasLength(1), reason: 'decoder failure cancels the active source');
+  });
+
+  test('DshHttpCarrier decodes >= 1 MiB JSON responses directly from UTF-8 bytes in a worker isolate', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final largeText = '中文-payload-${'x' * (1100 * 1024)}';
+    server.listen((request) async {
+      final bodyText = await utf8.decoder.bind(request).join();
+      final body = jsonDecode(bodyText) as Map<String, dynamic>;
+      final responseBytes = utf8.encode(
+        jsonEncode({
+          'type': 'server-response',
+          'rpcId': body['rpcId'],
+          'result': {
+            'ok': true,
+            'value': {'blob': largeText},
+          },
+        }),
+      );
+      expect(responseBytes.length, greaterThan(1024 * 1024));
+      request.response.headers.contentType = ContentType.json;
+      request.response.add(responseBytes);
+      await request.response.close();
+    });
+    final connection = DshConnection(Uri.parse('http://127.0.0.1:${server.port}'));
+    final carrier = DshHttpCarrier(connection);
+    addTearDown(carrier.close);
+    final result = await carrier.call('session/page', const {});
+    expect(result, isA<RpcOk>());
+    expect(((result as RpcOk).value! as Map)['blob'], largeText);
   });
 }
 

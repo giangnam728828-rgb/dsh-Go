@@ -21,6 +21,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'binary_response.dart';
 import 'connection.dart';
@@ -169,9 +170,7 @@ class DshHttpCarrier extends DshCarrier {
       }
       decoded = decodeBinaryResponse(response.body, boundary);
     } else {
-      final json = endpoint == 'session/page' && response.body.length < _largeJson
-          ? _parseJsonBody(response.body)
-          : _decodeJsonText(response.text);
+      final json = _decodeJsonBody(response.body);
       decoded = asMap(json is Future<Object?> ? await json : json);
     }
     tracer?.call(
@@ -189,18 +188,27 @@ class DshHttpCarrier extends DshCarrier {
   @override
   Future<DshMuxLink> openLink(MuxOptions options) async {
     final socket = await connection.connectWebSocket(remoteMuxPath);
-    return _WebSocketMuxLink(socket, tracer, options.pingInterval);
+    final pingInterval = _isDirectLoopback(connection) ? options.loopbackPingInterval : options.pingInterval;
+    return _WebSocketMuxLink(socket, tracer, pingInterval);
   }
 
   @override
   Future<void> close() async => connection.close();
 }
 
-/// `/api/remote.mux`: one JSON text frame per WebSocket message. The Host
-/// pings every 2 s (`dart:io` answers); [pingInterval] adds client pings for
-/// dead-link detection.
+bool _isDirectLoopback(DshConnection connection) {
+  if (connection.hostHeader != null) return false;
+  final raw = connection.baseUri.host;
+  final host = raw.startsWith('[') && raw.endsWith(']') ? raw.substring(1, raw.length - 1) : raw;
+  if (host.toLowerCase() == 'localhost') return true;
+  return InternetAddress.tryParse(host)?.isLoopback == true;
+}
+
+/// `/api/remote.mux`: one JSON text frame per WebSocket message. `dart:io`
+/// answers server pings; [pingInterval], when non-null, adds client pings for
+/// dead-link detection on non-loopback or forwarded links.
 class _WebSocketMuxLink implements DshMuxLink {
-  _WebSocketMuxLink(this._socket, this._tracer, Duration pingInterval) {
+  _WebSocketMuxLink(this._socket, this._tracer, Duration? pingInterval) {
     _socket.pingInterval = pingInterval;
   }
 
@@ -297,6 +305,13 @@ Object? _parseJsonBody(List<int> bytes) {
   } on FormatException {
     return null;
   }
+}
+
+/// Large JSON HTTP bodies decode directly from UTF-8 bytes inside a worker
+/// isolate, avoiding an intermediate multi-megabyte String on the UI isolate.
+FutureOr<Object?> _decodeJsonBody(Uint8List bytes) {
+  if (bytes.length < _largeJson) return _parseJsonBody(bytes);
+  return Isolate.run(() => _parseJsonBody(bytes), debugName: 'dsh-large-json');
 }
 
 /// Large JSON (follow snapshots, HTTP results with images) must not block

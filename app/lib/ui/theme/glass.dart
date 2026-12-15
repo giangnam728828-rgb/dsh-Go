@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../feel/feel.dart';
 import '../common/pressable.dart';
 import '../common/ui_trace.dart';
 
@@ -9,6 +10,29 @@ import 'motion.dart';
 import 'shapes.dart';
 import 'surfaces.dart';
 import 'theme_style.dart';
+
+/// Shared by the normal surface and cropped glass that samples its backdrop separately.
+typedef GlassFinish = ({
+  ShapeBorder shape,
+  GlassStyle style,
+  TextDirection? direction,
+  Color fill,
+  ImageFilterConfig? filter,
+});
+
+extension GlassFinishPainters on GlassFinish {
+  CustomPainter get edge => _GlassEdgePainter(
+    shape: shape,
+    hairline: style.hairline,
+    hairlineWidth: style.hairlineWidth,
+    rim: style.rim,
+    textDirection: direction,
+  );
+
+  CustomPainter? get shadow => style.shadows.isEmpty
+      ? null
+      : _GlassShadowPainter(shape: shape, shadows: style.shadows, textDirection: direction);
+}
 
 /// 玻璃表面:**模糊背后的内容 → 叠半透明填充 → 发丝描边 + 顶边高光 → 外投影**。
 ///
@@ -110,8 +134,7 @@ class GlassSurface extends StatelessWidget {
     return themeStyle.shapeFor(scaled);
   }
 
-  @override
-  Widget build(BuildContext context) {
+  GlassFinish resolveFinish(BuildContext context) {
     final surfaces = DshSurfaces.of(context);
     final themeStyle = DshThemeStyle.of(context);
     final s = style ?? surfaces.glass(tier);
@@ -125,7 +148,21 @@ class GlassSurface extends StatelessWidget {
         ? Color.lerp(s.fallbackFill, s.fill, settled ?? 1)!
         : (reduce || s.blurs ? s.fallbackFill : s.fill);
     final textDirection = Directionality.maybeOf(context);
-    final shape = _shapeFor(themeStyle, textDirection);
+    return (
+      shape: _shapeFor(themeStyle, textDirection),
+      style: s,
+      direction: textDirection,
+      fill: fill,
+      filter: useBlur ? _filterFor(s.blurs ? s.blurSigma : 14, s.saturation) : null,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final finish = resolveFinish(context);
+    final shape = finish.shape;
+    final config = finish.filter;
+    final useBlur = config != null;
     final tappable = onTap != null || onLongPress != null;
 
     Widget content = child ?? const SizedBox.shrink();
@@ -138,29 +175,25 @@ class GlassSurface extends StatelessWidget {
         type: MaterialType.transparency,
         child: InkWell(
           customBorder: shape,
-          onTap: onTap,
-          onLongPress: onLongPress,
+          // A tap felt light, a long press firmer, unless the handler feels its own way.
+          onTap: feelTap(onTap),
+          onLongPress: feelPress(onLongPress),
+          // InkWell's own long-press buzz would come on top of it.
+          enableFeedback: onLongPress == null,
           child: useBlur ? Pressable(behavior: HitTestBehavior.translucent, child: content) : content,
         ),
       );
     }
 
     content = CustomPaint(
-      foregroundPainter: _GlassEdgePainter(
-        shape: shape,
-        hairline: s.hairline,
-        hairlineWidth: s.hairlineWidth,
-        rim: s.rim,
-        textDirection: textDirection,
-      ),
+      foregroundPainter: finish.edge,
       child: DecoratedBox(
-        decoration: ShapeDecoration(shape: shape, color: fill),
+        decoration: ShapeDecoration(shape: shape, color: finish.fill),
         child: content,
       ),
     );
 
-    if (useBlur) {
-      final config = _filterFor(s.blurs ? s.blurSigma : 14, s.saturation);
+    if (config != null) {
       final sampling = settled != 0;
       content = grouped
           ? BackdropFilter.grouped(filterConfig: config, enabled: sampling, child: content)
@@ -168,11 +201,8 @@ class GlassSurface extends StatelessWidget {
       content = _clip(content, shape);
     }
 
-    if (s.shadows.isNotEmpty) {
-      content = CustomPaint(
-        painter: _GlassShadowPainter(shape: shape, shadows: s.shadows, textDirection: textDirection),
-        child: content,
-      );
+    if (finish.shadow case final painter?) {
+      content = CustomPaint(painter: painter, child: content);
     }
     if (tappable && !useBlur) {
       content = Pressable(behavior: HitTestBehavior.translucent, child: content);
@@ -191,10 +221,21 @@ class GlassSurface extends StatelessWidget {
     return ClipPath(clipper: ShapeBorderClipper(shape: shape), child: child);
   }
 
+  static final _filters = <(double, double), ImageFilterConfig>{};
+
   static ImageFilterConfig _filterFor(double sigma, double saturation) {
+    final key = (sigma, saturation);
+    final cached = _filters[key];
+    if (cached != null) return cached;
+    if (_filters.length >= 32) _filters.clear();
     final blur = ImageFilterConfig.blur(sigmaX: sigma, sigmaY: sigma, bounded: true);
-    if (saturation == 1) return blur;
-    return ImageFilterConfig.compose(outer: ImageFilterConfig(ColorFilter.matrix(_saturate(saturation))), inner: blur);
+    final config = saturation == 1
+        ? blur
+        : ImageFilterConfig.compose(
+            outer: ImageFilterConfig(ColorFilter.matrix(_saturate(saturation))),
+            inner: blur,
+          );
+    return _filters[key] = config;
   }
 
   /// 保亮度的饱和度矩阵(Rec. 709 权重)。
@@ -209,6 +250,22 @@ class GlassSurface extends StatelessWidget {
       0, 0, 0, 1, 0, //
     ];
   }
+}
+
+final _glassPaths = <(ShapeBorder, Rect, TextDirection?), Path>{};
+const _glassPathCacheLimit = 64;
+
+Path _cachedOuterPath(ShapeBorder shape, Rect rect, TextDirection? textDirection) {
+  final key = (shape, rect, textDirection);
+  final cached = _glassPaths.remove(key);
+  if (cached != null) {
+    _glassPaths[key] = cached;
+    return cached;
+  }
+  final path = shape.getOuterPath(rect, textDirection: textDirection);
+  if (_glassPaths.length >= _glassPathCacheLimit) _glassPaths.remove(_glassPaths.keys.first);
+  _glassPaths[key] = path;
+  return path;
 }
 
 /// 发丝描边 + 顶边高光。描边画在形状内侧,裁剪时不会被切掉一半。
@@ -232,7 +289,7 @@ class _GlassEdgePainter extends CustomPainter {
     if (size.isEmpty) return;
     final rect = Offset.zero & size;
     final width = math.max(hairlineWidth, 0.5);
-    final path = shape.getOuterPath(rect.deflate(width / 2), textDirection: textDirection);
+    final path = _cachedOuterPath(shape, rect.deflate(width / 2), textDirection);
     if (hairline.a > 0) {
       canvas.drawPath(
         path,
@@ -284,12 +341,12 @@ class _GlassShadowPainter extends CustomPainter {
     final outside = Path()
       ..fillType = PathFillType.evenOdd
       ..addRect(rect.inflate(extent + 2))
-      ..addPath(shape.getOuterPath(rect, textDirection: textDirection), Offset.zero);
+      ..addPath(_cachedOuterPath(shape, rect, textDirection), Offset.zero);
     canvas.save();
     canvas.clipPath(outside);
     for (final s in shadows) {
       canvas.drawPath(
-        shape.getOuterPath(rect.shift(s.offset).inflate(s.spreadRadius), textDirection: textDirection),
+        _cachedOuterPath(shape, rect.shift(s.offset).inflate(s.spreadRadius), textDirection),
         s.toPaint(),
       );
     }
@@ -316,9 +373,20 @@ class _GlassShadowPainter extends CustomPainter {
 /// the opaque fill immediately so disabling the blur cannot expose sharp background text.
 /// The blur stays in the tree throughout, so the panel's content is not rebuilt either.
 class SlidingGlass extends StatefulWidget {
-  const SlidingGlass({super.key, required this.motion, required this.tier, required this.borderRadius, this.child});
+  const SlidingGlass({
+    super.key,
+    required this.motion,
+    required this.tier,
+    required this.borderRadius,
+    this.held,
+    this.child,
+  });
 
   final Animation<double> motion;
+
+  /// Optional drag offset off rest (e.g. a sheet held under a finger): non-zero
+  /// keeps the surface unsampled behind its opaque fill.
+  final Animation<double>? held;
   final GlassTier tier;
   final BorderRadiusGeometry borderRadius;
   final Widget? child;
@@ -331,41 +399,75 @@ class _SlidingGlassState extends State<SlidingGlass> with SingleTickerProviderSt
   late final AnimationController _settled = AnimationController(
     vsync: this,
     duration: AppMotion.glassIn,
-    value: widget.motion.value == 1 ? 1 : 0,
+    value: _atRest ? 1 : 0,
   );
+
+  bool get _atRest =>
+      widget.motion.value == 1 &&
+      widget.motion.status != AnimationStatus.reverse &&
+      (widget.held?.value ?? 0) == 0;
+
+  bool _instant(BuildContext context) =>
+      AppMotion.reduced(context) ||
+      !DshSurfaces.of(context).blurEnabled ||
+      (MediaQuery.maybeHighContrastOf(context) ?? false) ||
+      uiTraceNoBlur;
 
   @override
   void initState() {
     super.initState();
     widget.motion.addListener(_sync);
+    widget.motion.addStatusListener(_onStatus);
+    widget.held?.addListener(_sync);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
   }
 
   @override
   void didUpdateWidget(SlidingGlass old) {
     super.didUpdateWidget(old);
-    if (identical(old.motion, widget.motion)) return;
-    old.motion.removeListener(_sync);
-    widget.motion.addListener(_sync);
-    _sync();
+    final motionChanged = !identical(old.motion, widget.motion);
+    final heldChanged = !identical(old.held, widget.held);
+    if (motionChanged) {
+      old.motion.removeListener(_sync);
+      old.motion.removeStatusListener(_onStatus);
+      widget.motion.addListener(_sync);
+      widget.motion.addStatusListener(_onStatus);
+    }
+    if (heldChanged) {
+      old.held?.removeListener(_sync);
+      widget.held?.addListener(_sync);
+    }
+    if (motionChanged || heldChanged) _sync();
   }
 
   @override
   void dispose() {
     widget.motion.removeListener(_sync);
+    widget.motion.removeStatusListener(_onStatus);
+    widget.held?.removeListener(_sync);
     _settled.dispose();
     super.dispose();
   }
 
+  void _onStatus(AnimationStatus _) => _sync();
+
   void _sync() {
     final value = widget.motion.value;
+    final atRest = _atRest;
     if (value == 0) {
       // Out of sight: nothing to fade, and no reason to keep sampling.
       if (_settled.value != 0) _settled.value = 0;
-    } else if (AppMotion.reduced(context)) {
-      _settled.value = value == 1 ? 1 : 0;
-    } else if (value == 1) {
+    } else if (_instant(context)) {
+      final target = atRest ? 1.0 : 0.0;
+      if (_settled.value != target || _settled.isAnimating) _settled.value = target;
+    } else if (atRest) {
       if (!_settled.isForwardOrCompleted) _settled.forward();
-    } else if (_settled.isForwardOrCompleted) {
+    } else if (_settled.isForwardOrCompleted || _settled.value != 0) {
       _settled.value = 0;
     }
   }

@@ -1,4 +1,3 @@
-import { mountCompanionTasks } from "./companion/task-service.js";
 // dsh-go-bridge, host half (docs/design/plugin-seams.md §5.2, §9.2).
 //
 //   GET  /dsh-go/v1/inventory   wire format v1: release, packages with browser halves, the last
@@ -11,24 +10,21 @@ import { mountCompanionTasks } from "./companion/task-service.js";
 //                               native plugin protocol v1 (docs/design/native-plugins-protocol.md),
 //                               backed by the `dshGo` service plugins get with ctx.inject(['dshGo'])
 //
-// All routes require what /api requires (Connection's Host/Origin fence plus the browser cookie
-// or an API credential), checked here as well as by the patched webserver. On a host whose
-// webserver lacks the dsh-app route guard (a remote host that installed this package) it wraps
-// every registered route with the same check, unless `guardRoutes: false`.
+// Private bridge routes require the owner admitted by WebServer. Older hosts use
+// Connection's Host/Origin and credential check; without the dsh-app route guard,
+// the bridge also guards registered routes unless `guardRoutes: false`.
 //
 // Zero dependencies: the dsh-app runtime loads this file by absolute path, where no
 // @deepseek-ai package resolves.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { STATUS_CODES, get as httpGet } from "node:http";
 import { get as httpsGet } from "node:https";
-import { createPluginConfig, pluginConfigUnavailable } from "./plugin-config.js";
 import { injectPromiseWithResolvers } from "./web-promise.js";
-import { createSessionDeletion, sessionDeletionUnavailable } from "./session-deletion.js";
-import { createSpeechRoutes } from "./speech.js";
+import { injectArrayCopies } from "./web-array.js";
+import { requestAdmission } from "./companion/request-admission.js";
 import { createUsage } from "./usage.js";
-import { createCompanionRoutes } from "./companion/routes.js";
 import { createCompanionScreenLines } from "./companion/screen-lines.js";
 import { createCompanionPromptContext, FULL_PRESET } from './companion/prompt-context.js';
 import { mountCompanionPhoneOwnership } from './companion/phone-ownership.js';
@@ -39,6 +35,8 @@ import { createCompanionSignals } from "./companion/signals.js";
 import { NativeCore } from "./native/core.js";
 import { effectiveLimits } from "./native/limits.js";
 import { STREAM_PATH, createNativeRoutes } from "./native/routes.js";
+import { EXEC_HOST_CHANNEL_PATH } from './exec-hosts/channel.js';
+import { createExecHostRoutes } from './exec-hosts/routes.js';
 
 export const name = "dsh-go-bridge";
 
@@ -50,7 +48,7 @@ const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.u
 const CAPABILITIES = [
   "inventory", "occupancy", "native-ui", "native-stream", "native-media", "native-files",
   "plugin-config", "session-deletion", "companion", "companion-prompt-context", "companion-recall", "companion-signals",
-  "speech",
+  "speech", "exec-hosts",
 ];
 const ORIGINAL = Symbol.for("cordis.original");
 const GUARDED = Symbol.for("dsh-go.guarded");
@@ -65,6 +63,45 @@ const isOfficial = (pkg) => typeof pkg === "string" && pkg.startsWith("@deepseek
 const str = (v, max) => (typeof v === "string" && v.length <= max ? v : undefined);
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const int = (v) => Math.round(num(v));
+
+const PLUGIN_CONFIG_BASE = `${PREFIX}/v1/plugin-config`;
+const SESSIONS_ROOT = `${PREFIX}/v1/sessions`;
+const SPEECH_ROOT = `${PREFIX}/v1/speech`;
+const COMPANION_ROOT = `${PREFIX}/v1/companion`;
+const COMPANION_TASKS_ROOT = `${COMPANION_ROOT}/tasks`;
+
+// Keep 503 unavailable bodies lightweight so plugin-config.js and session-deletion.js
+// can be lazily imported on their first matching request.
+function sessionDeletionUnavailable(req) {
+  try {
+    const path = new URL(req.url ?? "/", "http://dsh-go.invalid").pathname;
+    if (path === `${SESSIONS_ROOT}/deletion` || path === `${SESSIONS_ROOT}/delete`) {
+      return { error: { code: "unavailable", message: "Safe session deletion is unavailable." } };
+    }
+  } catch {}
+}
+
+function pluginConfigUnavailable(req) {
+  try {
+    const path = new URL(req.url ?? "/", "http://dsh-go.invalid").pathname;
+    if (path === PLUGIN_CONFIG_BASE || path.startsWith(`${PLUGIN_CONFIG_BASE}/`)) {
+      return { v: 1, error: { code: "host-unavailable", message: "主机配置服务暂不可用，请稍后重试。" } };
+    }
+  } catch {}
+}
+
+function hasPersistedCompanionTasks(facility) {
+  try {
+    const raw = facility?.[ORIGINAL] ?? facility;
+    const backendName = raw?.config?.routes?.companion_tasks ?? raw?.config?.backend;
+    const backend = raw?.ctx?.storage?.backend?.get?.(backendName);
+    const root = backend?.root;
+    if (typeof root === "string" && root.length > 0) {
+      return existsSync(join(root, "companion_tasks.json"));
+    }
+  } catch {}
+  return typeof facility?.dshGoOpenCompanionTasks === "function";
+}
 
 /** `@scope/name/sub` -> `@scope/name`, `name/sub` -> `name`; paths and `cordis:` rows -> undefined. */
 function packageOf(specifier) {
@@ -169,10 +206,15 @@ function send(res, status, body) {
   res.end(text);
 }
 
-/** Connection's verdict for one request: undefined (admit), 401, 403, or 503 while it is absent. */
-function rejectionOf(ctx, req) {
+/** Owner admission for bridge routes, retaining the legacy Connection verdict. */
+function rejectionOf(ctx, req, peer) {
+  const admission = requestAdmission(ctx, req, peer);
+  if (admission !== undefined) {
+    return admission.rejection ?? (admission.peer.principal.kind === "owner" ? undefined : 403);
+  }
   const connection = ctx.get("connection");
-  return connection === undefined ? 503 : connection.requestRejection(req);
+  if (connection === undefined) return 503;
+  return connection.requestRejection(req);
 }
 
 /**
@@ -180,16 +222,23 @@ function rejectionOf(ctx, req) {
  * already in the tables and every later registration. Returns the guard state.
  */
 function installFallbackGuard(webCtx, open) {
+  // New Connection hosts own route authentication in WebServer, including
+  // anonymous resources and the Peer passed to HTTP/upgrade handlers.
+  const nativeAdmission = connection => typeof connection?.admit === "function"
+    && typeof connection.requestRejection !== "function";
+  if (nativeAdmission(webCtx.get("connection"))) return () => "native";
   const raw = webCtx.webServer[ORIGINAL] ?? webCtx.webServer;
-  if (typeof raw.dshGoRouteRejection === "function") return "patched";
-  if (raw[GUARDED]) return "bridge";
+  if (typeof raw.dshGoRouteRejection === "function") return () => "patched";
+  if (raw[GUARDED]) return () => "bridge";
+  let mode = "bridge";
+  let undo;
   const openSet = new Set(open);
   const wrapHttp = (route) => {
     if (route[GUARDED] || openSet.has(`${route.kind} ${route.path}`)) return route;
     return {
       ...route,
       [GUARDED]: route,
-      handler: async (req, res) => {
+      handler: async (req, res, peer) => {
         const status = rejectionOf(webCtx, req);
         if (status !== undefined) {
           const unavailable = status === 503 && (sessionDeletionUnavailable(req) || pluginConfigUnavailable(req));
@@ -197,7 +246,7 @@ function installFallbackGuard(webCtx, open) {
           res.end(req.method === "HEAD" ? undefined : unavailable ? JSON.stringify(unavailable) : `${STATUS_CODES[status]}\n`);
           return;
         }
-        return route.handler(req, res);
+        return route.handler(req, res, peer);
       },
     };
   };
@@ -206,9 +255,9 @@ function installFallbackGuard(webCtx, open) {
     return {
       ...route,
       [GUARDED]: route,
-      handler: (req, socket, head) => {
+      handler: (req, socket, head, peer) => {
         const status = rejectionOf(webCtx, req);
-        if (status === undefined) return route.handler(req, socket, head);
+        if (status === undefined) return route.handler(req, socket, head, peer);
         socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\nX-Dsh-Go-Guard: reject\r\n\r\n`);
       },
     };
@@ -228,7 +277,10 @@ function installFallbackGuard(webCtx, open) {
     raw.register = function (route) { return register.call(this, wrapHttp(route)); };
     raw.registerUpgrade = function (route) { return registerUpgrade.call(this, wrapUpgrade(route)); };
     raw[GUARDED] = true;
-    return () => {
+    let active = true;
+    return undo = () => {
+      if (!active) return;
+      active = false;
       delete raw.register;
       delete raw.registerUpgrade;
       delete raw[GUARDED];
@@ -237,7 +289,12 @@ function installFallbackGuard(webCtx, open) {
       unwrap(raw.upgrades);
     };
   }, "dsh-go-bridge: fallback route guard");
-  return "bridge";
+  webCtx.inject(["connection"], (connected) => {
+    if (!nativeAdmission(connected.get("connection"))) return;
+    undo();
+    mode = "native";
+  });
+  return () => mode;
 }
 
 function packageList(ctx, graph) {
@@ -317,13 +374,16 @@ export function apply(ctx, config) {
   const companionStore = createCompanionStore();
   const companionContexts = createRecallContexts();
   let recallDisposed = false;
-  const recallAdapter = import("./companion/recall-engine.js")
-    .then((module) => recallDisposed ? undefined : module.createRecallEngineAdapter(ctx, { contexts: companionContexts }))
-    .then((adapter) => {
-      if (!recallDisposed && adapter) ctx.provide("dshGoCompanionRecallEngine", adapter);
-      return recallDisposed ? undefined : adapter;
-    }).catch(() => undefined);
-  companionRecall = createRecallCoordinator({ store: companionStore, adapter: recallAdapter, promptContext: companionPrompt });
+  const loadRecallAdapter = () => {
+    if (recallDisposed) return undefined;
+    return import("./companion/recall-engine.js")
+      .then((module) => recallDisposed ? undefined : module.createRecallEngineAdapter(ctx, { contexts: companionContexts }))
+      .then((adapter) => {
+        if (!recallDisposed && adapter) ctx.provide("dshGoCompanionRecallEngine", adapter);
+        return recallDisposed ? undefined : adapter;
+      }).catch(() => undefined);
+  };
+  companionRecall = createRecallCoordinator({ store: companionStore, adapter: loadRecallAdapter, promptContext: companionPrompt });
   companionRecall.registerContext = companionContexts.registerContext;
   ctx.provide("dshGoCompanionRecall", companionRecall);
   ctx.effect(() => () => {
@@ -335,12 +395,32 @@ export function apply(ctx, config) {
   let pluginConfig;
   ctx.on("internal/status", (fiber) => { native.markDirty(); pluginConfig?.statusChanged(fiber); });
 
-  mountCompanionTasks(ctx);
+  let activeTaskCtx;
+  let taskMount;
+  const ensureCompanionTasks = () => {
+    if (!activeTaskCtx) return Promise.resolve();
+    const targetCtx = activeTaskCtx;
+    return taskMount ??= import("./companion/task-service.js")
+      .then(({ activateCompanionTasks }) => activeTaskCtx === targetCtx ? activateCompanionTasks(targetCtx) : undefined)
+      .catch(() => {});
+  };
+  ctx.inject(["storageDomain", "fs", "agents", "sessions", "sessionPersistence"], (taskCtx) => {
+    activeTaskCtx = taskCtx;
+    taskMount = undefined;
+    taskCtx.effect(() => () => {
+      if (activeTaskCtx === taskCtx) { activeTaskCtx = undefined; taskMount = undefined; }
+    }, "dsh-go-bridge: companion tasks gate");
+    if (hasPersistedCompanionTasks(taskCtx.get("storageDomain"))) {
+      void ensureCompanionTasks();
+    }
+  });
 
   ctx.inject(["webServer"], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.tapIndex(injectPromiseWithResolvers),
       "dsh-go-bridge: browser Promise.withResolvers");
-    const routeGuardMode = options.guardRoutes === false ? "off" : installFallbackGuard(webCtx, open);
+    webCtx.effect(() => webCtx.webServer.tapIndex(injectArrayCopies),
+      "dsh-go-bridge: browser array copies");
+    const routeGuardMode = options.guardRoutes === false ? () => "off" : installFallbackGuard(webCtx, open);
 
     // Guard self-test: a credential-less request to an unauthenticated route registered like any
     // plugin route must be refused before its handler runs. Measured, never assumed, because the
@@ -403,22 +483,68 @@ export function apply(ctx, config) {
           ...(occupancy.unresolved === undefined ? {} : { unresolved: occupancy.unresolved }),
         },
         routeGuard: await probeGuard(),
-        routeGuardMode,
+        routeGuardMode: routeGuardMode(),
       };
     };
 
     const nativeRoutes = createNativeRoutes(native, { beginUsage: usage.beginPlugin });
-    pluginConfig = createPluginConfig(webCtx, { readBody, send });
-    const sessionDeletion = createSessionDeletion(webCtx, { readBody, send });
-    const speechRoutes = createSpeechRoutes(webCtx, { send, fetch: options.speech?.fetch, apiKeyEnv: options.speech?.apiKeyEnv });
-    webCtx.effect(() => () => speechRoutes.dispose(), "dsh-go-bridge: speech routes");
-    const companionRoutes = createCompanionRoutes({ send, store: companionStore, recall: companionRecall, signals: companionSignals, ctx: webCtx, promptContext: companionPrompt });
-    webCtx.effect(() => () => companionRoutes.dispose(), 'dsh-go-bridge: companion auxiliary requests');
+    const execHostRoutes = createExecHostRoutes(webCtx, { enabled: options.appExecHosts === true, send });
+    let webDisposed = false;
+    let pluginConfigPromise;
+    let sessionDeletionPromise;
+    let speechRoutes;
+    let speechRoutesPromise;
+    let companionRoutes;
+    let companionRoutesPromise;
+    const getPluginConfig = () => pluginConfigPromise ??= import("./plugin-config.js")
+      .then(({ createPluginConfig }) => {
+        const service = createPluginConfig(webCtx, { readBody, send });
+        if (!webDisposed) pluginConfig = service;
+        return service;
+      })
+      .catch((error) => { pluginConfigPromise = undefined; throw error; });
+    const getSessionDeletion = () => sessionDeletionPromise ??= import("./session-deletion.js")
+      .then(({ createSessionDeletion }) => createSessionDeletion(webCtx, { readBody, send }))
+      .catch((error) => { sessionDeletionPromise = undefined; throw error; });
+    const getSpeechRoutes = () => speechRoutesPromise ??= import("./speech.js")
+      .then(({ createSpeechRoutes }) => {
+        const routes = createSpeechRoutes(webCtx, { send, fetch: options.speech?.fetch, apiKeyEnv: options.speech?.apiKeyEnv });
+        if (webDisposed) routes.dispose();
+        else speechRoutes = routes;
+        return routes;
+      })
+      .catch((error) => { speechRoutesPromise = undefined; throw error; });
+    const getCompanionRoutes = () => companionRoutesPromise ??= import("./companion/routes.js")
+      .then(({ createCompanionRoutes }) => {
+        const routes = createCompanionRoutes({ send, store: companionStore, recall: companionRecall, signals: companionSignals, ctx: webCtx, promptContext: companionPrompt });
+        if (webDisposed) routes.dispose();
+        else companionRoutes = routes;
+        return routes;
+      })
+      .catch((error) => { companionRoutesPromise = undefined; throw error; });
+    webCtx.effect(() => () => {
+      webDisposed = true;
+      pluginConfig = undefined;
+      speechRoutes?.dispose();
+    }, "dsh-go-bridge: speech routes");
+    webCtx.effect(() => () => { companionRoutes?.dispose(); }, 'dsh-go-bridge: companion auxiliary requests');
     webCtx.effect(() => () => nativeRoutes.dispose(), "dsh-go-bridge: native routes");
+    webCtx.effect(() => () => execHostRoutes.dispose(), 'dsh-go-bridge: execution host channel');
+    webCtx.effect(() => webCtx.webServer.registerUpgrade({
+      path: EXEC_HOST_CHANNEL_PATH,
+      handler: (req, socket, head, peer) => {
+        const rejection = rejectionOf(webCtx, req, peer);
+        if (rejection !== undefined) {
+          socket.end(`HTTP/1.1 ${rejection} ${STATUS_CODES[rejection]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+          return;
+        }
+        execHostRoutes.upgrade(req, socket, head, requestAdmission(webCtx, req, peer)?.peer);
+      },
+    }), 'dsh-go-bridge: execution host upgrade');
     webCtx.effect(() => webCtx.webServer.registerUpgrade({
       path: STREAM_PATH,
-      handler: (req, socket, head) => {
-        const rejection = rejectionOf(webCtx, req);
+      handler: (req, socket, head, peer) => {
+        const rejection = rejectionOf(webCtx, req, peer);
         if (rejection !== undefined) {
           socket.end(`HTTP/1.1 ${rejection} ${STATUS_CODES[rejection]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
           return;
@@ -427,11 +553,12 @@ export function apply(ctx, config) {
       },
     }), "dsh-go-bridge: native stream");
 
-    const handler = async (req, res) => {
-      const rejection = rejectionOf(webCtx, req);
+    const handler = async (req, res, peer) => {
+      const rejection = rejectionOf(webCtx, req, peer);
       if (rejection !== undefined) return send(res, rejection, rejection === 503 && (sessionDeletionUnavailable(req) || pluginConfigUnavailable(req)) || STATUS_CODES[rejection]);
       const url = new URL(req.url ?? "/", "http://dsh-go.invalid");
       const path = url.pathname;
+      if (execHostRoutes.handle(req, res, path)) return;
       if (path === `${PREFIX}/v1/usage/collect`) {
         if (req.method !== "POST") return send(res, 405);
         if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) return send(res, 403);
@@ -439,10 +566,22 @@ export function apply(ctx, config) {
         if (body?.toString() !== "on" && body?.toString() !== "off") return send(res, 400);
         return send(res, 200, usage.pull(body.toString() === "on"));
       }
-      if (await sessionDeletion.handle(req, res, path)) return;
-      if (await pluginConfig.handle(req, res, path)) return;
-      if (await speechRoutes.handle(req, res, path)) return;
-      if (await companionRoutes.handle(req, res, path)) return;
+      if (path === `${SESSIONS_ROOT}/deletion` || path === `${SESSIONS_ROOT}/delete`) {
+        if (await (await getSessionDeletion()).handle(req, res, path)) return;
+      }
+      if (path === PLUGIN_CONFIG_BASE || path.startsWith(`${PLUGIN_CONFIG_BASE}/`)) {
+        if (req.method === "POST" && (req.aborted || (req.destroyed && !req.complete))) return;
+        if (await (await getPluginConfig()).handle(req, res, path)) return;
+      }
+      if (path === SPEECH_ROOT || path === `${SPEECH_ROOT}/tts` || path === `${SPEECH_ROOT}/asr`) {
+        if (await (await getSpeechRoutes()).handle(req, res, path)) return;
+      }
+      if (path === COMPANION_ROOT || path.startsWith(`${COMPANION_ROOT}/`)) {
+        if (path === COMPANION_TASKS_ROOT || path.startsWith(`${COMPANION_TASKS_ROOT}/`)) {
+          await ensureCompanionTasks();
+        }
+        if (await (await getCompanionRoutes()).handle(req, res, path)) return;
+      }
       if (path.startsWith(`${PREFIX}/v1/`) && await nativeRoutes.handle(req, res, path, url)) return;
       if (path === `${PREFIX}/v1/capabilities`) {
         if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: { code: "method-not-allowed", message: "method not allowed" } });

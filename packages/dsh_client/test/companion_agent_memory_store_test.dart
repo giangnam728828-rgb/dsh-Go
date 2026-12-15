@@ -4776,6 +4776,19 @@ void main() {
     });
   }
 
+  test('a strict tool call that fills optional fields with empty strings still creates a card', () {
+    const fact = '我喜欢喝不加糖的豆浆。';
+    final turn = begin(say('source', fact));
+    final receipt = call(turn, 'strict', 'remember', {'card': '', 'source': ' ', 'collection': '', 'text': fact});
+    expect(receipt.applied, isTrue);
+    expect(store.cards().single['id'], receipt.targetId);
+    expect(store.cards().single['collection'], 'about_you');
+    expect(call(turn, 'strict-empty', 'remember', {'card': '', 'text': ' '}).code, 'content_empty');
+    // A retry of the same call that leaves the blank fields out is the same call.
+    expect(call(turn, 'strict', 'remember', {'text': fact}).targetId, receipt.targetId);
+    expect(store.cards(), hasLength(1));
+  });
+
   test('unknown and empty calls write no cards and one source keeps its three-card budget', () {
     final source = say('source', '我们慢慢聊就好。');
     final turn = begin(source);
@@ -5961,7 +5974,7 @@ void main() {
     final before = store.archive;
     restoreOldMemorySchema(database, 14);
     reopen();
-    expect(database.select('PRAGMA user_version').single['user_version'], 24);
+    expect(database.select('PRAGMA user_version').single['user_version'], 25);
     expect(store.cards(), [card]);
     expect(store.archive, before);
     expect(database.select('SELECT * FROM memory_agent_turns'), isEmpty);
@@ -7661,7 +7674,7 @@ void main() {
       if (correction == 'years') {
         restoreOldMemorySchema(database, 20);
         reopen();
-        expect(database.select('PRAGMA user_version').single['user_version'], 24);
+        expect(database.select('PRAGMA user_version').single['user_version'], 25);
       }
       now = corrected - day;
       say('corrected-yesterday', '昨天一起练了吉他。');
@@ -9065,7 +9078,7 @@ void main() {
     );
     expect(classify(early).code, 'presentation_not_current');
     expect(classify(answer).applied, isTrue);
-    expect(database.userVersion, 24);
+    expect(database.userVersion, 25);
   });
 
   test('a migrated question keeps its old answer evidence without adopting a later frame boundary', () {
@@ -9080,7 +9093,7 @@ void main() {
     final answer = sayAs('old-answer', '客队。', role);
     restoreOldMemorySchema(database, 23);
     reopen();
-    expect(database.userVersion, 24);
+    expect(database.userVersion, 25);
     final claim = store.nextAgentMaintenance(
       kind: 'extract', offsetMinutes: 0, estimateTokens: (text) => text.length, forceTail: true,
     )!;
@@ -9296,7 +9309,7 @@ void main() {
       expect(database.select('PRAGMA user_version').single['user_version'], 15);
       expect(database.select('PRAGMA foreign_key_check'), isEmpty);
       reopen();
-      expect(database.select('PRAGMA user_version').single['user_version'], 24);
+      expect(database.select('PRAGMA user_version').single['user_version'], 25);
       expect(database.select('PRAGMA foreign_key_check'), isEmpty);
       expect(store.archive, archive);
       expect(store.cards(), beforeCard);
@@ -9820,7 +9833,7 @@ void main() {
         }
         restoreOldMemorySchema(database, 22);
         reopen();
-        expect(database.userVersion, 24);
+        expect(database.userVersion, 25);
         final retry = claim();
         database.execute('PRAGMA cache_size=8');
         database.execute('PRAGMA shrink_memory');

@@ -111,10 +111,15 @@ class CompanionPackException implements Exception {
 class CompanionCharacter {
   const CompanionCharacter({this.name, this.author, this.license, this.source, this.lines});
 
+  static final _unpairedSurrogate = RegExp(r'\p{Cs}', unicode: true);
+
   factory CompanionCharacter.fromJson(Object? json) {
     final map = json is Map ? json : const {};
-    String? text(String key) =>
-        map[key] is String && (map[key] as String).trim().isNotEmpty ? map[key] as String : null;
+    String? text(String key) {
+      final value = map[key];
+      return value is String && value.trim().isNotEmpty ? value.replaceAll(_unpairedSurrogate, '\uFFFD') : null;
+    }
+
     return CompanionCharacter(
       name: text('name'),
       author: text('author'),
@@ -395,9 +400,10 @@ class CompanionPackStore {
   );
 
   /// Deletes the shelved character with [key]; the active one stays as is.
-  Future<void> removeShelved(String key) => _exclusive(
+  Future<void> removeShelved(String key, {WorkshopReceipt? expectedWorkshop}) => _exclusive(
     () => _change(stopReaders: false, () async {
       final shelved = _shelved(key);
+      if (expectedWorkshop != null) await workshopCheckRemoval(shelved, expectedWorkshop);
       if (!await shelved.exists()) return;
       final trash = Directory('${root.path}/pack.trash');
       if (await trash.exists()) await trash.delete(recursive: true);

@@ -1,4 +1,4 @@
-/// Host limits for the protected display/keyword path (ADDENDUM-04 T21).
+/// Host limits for the protected display/keyword regex path.
 /// Sizes count UTF-8 bytes, while match positions remain UTF-16 offsets.
 final class RegexLimits {
   const RegexLimits({
@@ -113,6 +113,14 @@ final class RegexDisplayResult {
   final int replacements;
   final bool cancelled;
   final List<RegexDepthLimit> depthLimits;
+}
+
+/// A UTF-16 code unit accounts for one to three UTF-8 bytes. Scan only when
+/// the bounds straddle [limit] and the exact count could change admission.
+bool regexExceedsUtf8Limit(String text, int limit) {
+  if (text.length > limit) return true;
+  if (text.length <= limit ~/ 3) return false;
+  return regexUtf8Length(text, stopAfter: limit) > limit;
 }
 
 /// Counts without allocating an encoded copy and without changing the text.

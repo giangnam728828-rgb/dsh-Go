@@ -2,7 +2,7 @@
 // person may look for, in one table. A row takes its title from here (the
 // `spot:` of SettingsTile and friends), so the page and the index can't drift
 // apart; search, page links (`dshgo://open/<id>`) and the guide's paths all
-// read the same entries. docs/design/settings-ia.md §4.5.
+// read the same entries.
 //
 // Pure data: no page widgets here (they are in settings_pages.dart), so any
 // row can import it.
@@ -46,7 +46,13 @@ enum SpotCondition {
   animationsOn,
 
   /// Only in builds that come with a Workshop.
-  workshopBuilt;
+  workshopBuilt,
+
+  /// Only while 精简模式 hasn't put the pet away.
+  petsShown,
+
+  /// Only while 精简模式 hasn't put 社区 away.
+  communityShown;
 
   String label(L10n l10n) => switch (this) {
     localHost => l10n.searchNeedsLocal,
@@ -56,6 +62,7 @@ enum SpotCondition {
     openChat => l10n.searchNeedsChat,
     animationsOn => l10n.searchNeedsAnimations,
     workshopBuilt => l10n.searchNeedsWorkshop,
+    petsShown || communityShown => l10n.searchNeedsSlimShown,
   };
 }
 
@@ -371,7 +378,7 @@ const pluginFormPrefix = 'plugin:';
 
 // ── Pages ────────────────────────────────────────────────────────────────────
 
-// The hub's groups, by intent (docs/design/settings-ia.md §4.2).
+// The hub's groups, by intent.
 String _ai(L10n l) => l.hubGroupAi;
 String _abilities(L10n l) => l.hubGroupCapabilities;
 String _look(L10n l) => l.hubSettingsAppearance;
@@ -529,6 +536,7 @@ final _pages = <SettingsPageMeta>[
     ohosKeywords: (l) => l.harmonyKwPets,
     freq: Freq.medium,
     links: const ['pets'],
+    condition: SpotCondition.petsShown,
   ),
   // 通用
   SettingsPageMeta(
@@ -749,6 +757,7 @@ abstract final class Spots {
     group: _help,
     title: (l) => l.hubSettingsCommunity,
     keywords: (l) => l.searchKwCommunity,
+    condition: SpotCondition.communityShown,
   );
 
   // 模型.
@@ -949,6 +958,13 @@ abstract final class Spots {
     androidOnly: true,
     iosToo: true,
   );
+  static final petOverlayFade = SettingSpot(
+    'pet-overlay-fade',
+    page: SettingsPageId.pets,
+    title: (l) => l.botsPetFadeIdle,
+    keywords: (l) => l.searchKwPetFade,
+    androidOnly: true,
+  );
   static final petOverlayShows = SettingSpot(
     'pet-overlay-shows',
     page: SettingsPageId.pets,
@@ -978,6 +994,13 @@ abstract final class Spots {
   );
 
   // 界面.
+  static final slimMode = SettingSpot(
+    'slim-mode',
+    page: SettingsPageId.interface,
+    title: (l) => l.slimTitle,
+    keywords: (l) => l.searchKwSlimMode,
+    link: 'slim-mode',
+  );
   static final uiMode = SettingSpot(
     'ui-mode',
     page: SettingsPageId.interface,
@@ -1109,6 +1132,34 @@ abstract final class Spots {
     keywords: (l) => l.searchKwFluidMotion,
     condition: SpotCondition.animationsOn,
   );
+  static final progressiveBlur = SettingSpot(
+    'progressive-blur',
+    page: SettingsPageId.performance,
+    title: (l) => l.performanceProgressiveBlur,
+    keywords: (l) => l.searchKwMotionDetails,
+    condition: SpotCondition.animationsOn,
+  );
+  static final textShimmer = SettingSpot(
+    'text-shimmer',
+    page: SettingsPageId.performance,
+    title: (l) => l.performanceTextShimmer,
+    keywords: (l) => l.searchKwMotionDetails,
+    condition: SpotCondition.animationsOn,
+  );
+  static final textScramble = SettingSpot(
+    'text-scramble',
+    page: SettingsPageId.performance,
+    title: (l) => l.performanceTextScramble,
+    keywords: (l) => l.searchKwMotionDetails,
+    condition: SpotCondition.animationsOn,
+  );
+  static final dynamicToolbar = SettingSpot(
+    'dynamic-toolbar',
+    page: SettingsPageId.performance,
+    title: (l) => l.performanceDynamicToolbar,
+    keywords: (l) => l.searchKwMotionDetails,
+    condition: SpotCondition.animationsOn,
+  );
 
   // 通知.
   static final notifyEnabled = SettingSpot(
@@ -1207,6 +1258,27 @@ abstract final class Spots {
     title: (l) => l.workspaceRecoveryEnable,
     altTitle: (l) => l.workspaceRecoveryDisable,
     keywords: (l) => l.searchKwWorkspaceRecovery,
+  );
+  static final workspaceShare = SettingSpot(
+    'saf-workspace-share',
+    page: SettingsPageId.engine,
+    title: (l) => l.fileSharingWorkspaceTitle,
+    keywords: (l) => l.searchKwWorkspaceShare,
+    androidOnly: true,
+  );
+  static final rootMaintenance = SettingSpot(
+    'saf-root-maintenance',
+    page: SettingsPageId.engine,
+    title: (l) => l.fileSharingRootMaintenanceTitle,
+    keywords: (l) => l.searchKwRootMaintenance,
+    androidOnly: true,
+  );
+  static final openDocumentsUi = SettingSpot(
+    'saf-open-documents-ui',
+    page: SettingsPageId.engine,
+    title: (l) => l.fileSharingOpenFilesTitle,
+    keywords: (l) => l.searchKwOpenDocumentsUi,
+    androidOnly: true,
   );
   static final engineReset = SettingSpot(
     'engine-reset',
@@ -1343,10 +1415,12 @@ final _rows = <SettingSpot>[
   Spots.petQuiet,
   Spots.petOutsideApp,
   Spots.petDisplayWhen,
+  Spots.petOverlayFade,
   Spots.petOverlayShows,
   Spots.petOverlayFraming,
   Spots.petMake,
   Spots.workshop,
+  Spots.slimMode,
   Spots.uiMode,
   Spots.hardwareEnterSends,
   Spots.chatSuggestions,
@@ -1366,6 +1440,10 @@ final _rows = <SettingSpot>[
   Spots.blur,
   Spots.animations,
   Spots.fluidMotion,
+  Spots.progressiveBlur,
+  Spots.textShimmer,
+  Spots.textScramble,
+  Spots.dynamicToolbar,
   Spots.notifyEnabled,
   Spots.notifyDone,
   Spots.notifyFailed,
@@ -1380,6 +1458,9 @@ final _rows = <SettingSpot>[
   Spots.autoSafe,
   Spots.safeMode,
   Spots.workspaceRecovery,
+  Spots.workspaceShare,
+  Spots.rootMaintenance,
+  Spots.openDocumentsUi,
   Spots.engineReset,
   Spots.engineUninstall,
   Spots.addSshHost,

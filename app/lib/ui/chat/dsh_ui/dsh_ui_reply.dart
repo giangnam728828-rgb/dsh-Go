@@ -24,6 +24,9 @@ enum DshUiReplyKind {
   /// `取消` / `取消：再想想`。
   cancel,
 
+  /// `提交：单价=5,000；数量=2`：一张交互卡的表单。
+  form,
+
   /// 首行有标记，第二行不认识（手改过或以后的格式）。
   other,
 }
@@ -51,6 +54,15 @@ final class DshUiReply {
     return DshUiReply(kind: kind, title: _flat(title), value: flat == null || flat == fallback ? null : flat);
   }
 
+  /// 表单：[fields] 是「名称=值」，按表单里的顺序，只用卡片上看得到的字。
+  factory DshUiReply.form(List<(String, String)> fields, {String? title}) {
+    final body = [
+      for (final (label, value) in fields)
+        if (_flat(label) case final name?) '$name=${_flat(value) ?? '—'}',
+    ].join(_fieldJoin);
+    return DshUiReply(kind: DshUiReplyKind.form, title: _flat(title), value: body.isEmpty ? null : body);
+  }
+
   final DshUiReplyKind kind;
 
   /// 视图的标题（根节点的 `title`），用来认出答的是哪张卡。
@@ -73,6 +85,7 @@ final class DshUiReply {
       ].join('\n'),
       DshUiReplyKind.confirm => value == null ? appL10n.commonConfirm : appL10n.viewUiReplyConfirm(value!),
       DshUiReplyKind.cancel => value == null ? appL10n.commonCancel : appL10n.viewUiReplyCancel(value!),
+      DshUiReplyKind.form => appL10n.viewUiReplyForm(value ?? ''),
       DshUiReplyKind.other => value ?? '',
     };
     return body.isEmpty ? head : '$head\n$body';
@@ -88,6 +101,7 @@ final class DshUiReply {
     },
     DshUiReplyKind.confirm => value == null ? appL10n.viewUiConfirmed : appL10n.viewUiConfirmedValue(value!),
     DshUiReplyKind.cancel => value == null ? appL10n.commonCancelled : appL10n.viewUiCancelledValue(value!),
+    DshUiReplyKind.form => value == null ? appL10n.viewUiSubmitted : appL10n.viewUiSubmittedValue(value!),
     DshUiReplyKind.other => value == null || value!.isEmpty ? appL10n.viewUiReplied : value!,
   };
 
@@ -126,13 +140,18 @@ final class DshUiReply {
 }
 
 const _join = '、'; // l10n:keep reply selection protocol delimiter
+const _fieldJoin = '；'; // l10n:keep reply form protocol delimiter
 
 /// 「其他」那一行：用户自己填的答案。中英文都认（发出去时按界面语言写）。
 final _otherLine = RegExp(r'^(其他|Other)\s*[：:]\s*(.*)$');
+final _newlines = RegExp(r'\s*[\r\n]+\s*');
+final _lineBreak = RegExp(r'\r?\n');
+// l10n:keep legacy reply protocol parser
+final _replyColon = RegExp(r'^(选择|确认|取消|提交|Select|Confirm|Cancel|Submit)\s*(?:[：:]\s*(.*))?$');
 
 /// 换行压成空格：label 和标题都要留在一行里，第二行才认得出来。
 String? _flat(String? text) {
-  final flat = text?.replaceAll(RegExp(r'\s*[\r\n]+\s*'), ' ').trim();
+  final flat = text?.replaceAll(_newlines, ' ').trim();
   return flat == null || flat.isEmpty ? null : flat;
 }
 
@@ -140,7 +159,7 @@ String? _flat(String? text) {
 DshUiReply? parseDshUiReply(String text) {
   final trimmed = text.trimLeft();
   if (!trimmed.startsWith(dshUiReplyMarker)) return null;
-  final lines = trimmed.split(RegExp(r'\r?\n'));
+  final lines = trimmed.split(_lineBreak);
   final head = lines.first.trim();
   final title = _flat(head.substring(dshUiReplyMarker.length));
   final body = [
@@ -153,8 +172,7 @@ DshUiReply? parseDshUiReply(String text) {
   if (_otherLine.firstMatch(first) case final other?) {
     return DshUiReply(kind: DshUiReplyKind.choice, title: title, freetext: _flat(other.group(2)));
   }
-  // l10n:keep legacy reply protocol parser
-  final colon = RegExp(r'^(选择|确认|取消|Select|Confirm|Cancel)\s*(?:[：:]\s*(.*))?$').firstMatch(first);
+  final colon = _replyColon.firstMatch(first);
   if (colon == null) {
     return DshUiReply(kind: DshUiReplyKind.other, title: title, value: first);
   }
@@ -164,6 +182,8 @@ DshUiReply? parseDshUiReply(String text) {
     '选择' || 'Select' => DshUiReplyKind.choice,
     // l10n:keep legacy reply protocol value
     '确认' || 'Confirm' => DshUiReplyKind.confirm,
+    // l10n:keep reply protocol value
+    '提交' || 'Submit' => DshUiReplyKind.form,
     _ => DshUiReplyKind.cancel,
   };
   // 「其他：…」跟在同一行后面：只对选择有意义。
@@ -226,23 +246,26 @@ DshUiState dshUiStateFor({
   required bool running,
   List<String> pending = const [],
 }) {
-  final index = items.indexWhere((item) => item is AssistantChatItem && item.id == messageId);
+  // Scan backwards: live drafts and recent replies sit at the tail.
+  var index = -1;
+  for (var i = items.length - 1; i >= 0; i--) {
+    final item = items[i];
+    if (item is AssistantChatItem && item.id == messageId) {
+      index = i;
+      break;
+    }
+  }
   if (index < 0) return DshUiState.expired;
   final message = items[index] as AssistantChatItem;
-  return dshUiStateAfter(
-    items
-        .skip(index + 1)
-        .map(
-          (item) => switch (item) {
-            UserChatItem() => (user: true, text: item.text),
-            AssistantChatItem() => (user: false, text: item.text),
-            _ => null,
-          },
-        )
-        .nonNulls,
-    running: running || message.streaming,
-    pending: pending,
-  );
+  var laterReply = false;
+  for (var i = index + 1; i < items.length; i++) {
+    final item = items[i];
+    if (item is UserChatItem) return _after(item.text);
+    if (item is AssistantChatItem && item.text.trim().isNotEmpty) laterReply = true;
+  }
+  if (pending.isNotEmpty) return _after(pending.first);
+  if (laterReply) return DshUiState.expired;
+  return (running || message.streaming) ? DshUiState.running : DshUiState.live;
 }
 
 /// [dshUiStateFor] for any transcript (a DS Bot's too): [later] is what came after the
@@ -294,6 +317,11 @@ DshUiAnswer? dshUiAnswerFor(DshUiView view, DshUiReply reply) {
         if (node is DshUiConfirm) {
           return DshUiAnswer(nodePath: node.path, confirmed: reply.kind == DshUiReplyKind.confirm);
         }
+      }
+      return null;
+    case DshUiReplyKind.form:
+      for (final node in view.nodes) {
+        if (node is DshUiControlContainer && node.kind == 'form') return DshUiAnswer(nodePath: node.path);
       }
       return null;
     case DshUiReplyKind.other:

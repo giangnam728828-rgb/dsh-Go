@@ -149,8 +149,9 @@ fi
 if [[ $RUN_MODE == 1 && $DL_ON == 0 ]]; then
   problems+=("--run requires DL_BUCKET and DL_BASE_URL (do not pass --no-dl)")
 fi
-if [[ $VERIFY == 1 && $RUN_MODE == 0 ]]; then
-  [[ -s "$TOKEN_FILE" ]] || problems+=("no channel token at $TOKEN_FILE (BETA_TOKEN_FILE; scripts/beta-keys.sh channel-add): R2 is read back with it")
+# Skipping the readback still requires checking existing beta files before upload.
+if [[ $RUN_MODE == 0 && ( $VERIFY == 1 || $DRY == 0 ) ]]; then
+  [[ -s "$TOKEN_FILE" ]] || problems+=("no channel token at $TOKEN_FILE (BETA_TOKEN_FILE): required to check R2 before uploading")
 fi
 if [[ $DL_ON == 1 ]]; then
   [[ "$DL_BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]] || problems+=("DL_BUCKET is odd ($DL_BUCKET)")
@@ -281,9 +282,11 @@ PY
   fi
 
   up() {
-    local code length
-    read -r code length < <({ curl -sS --retry 5 --retry-all-errors -o /dev/null -I "${@:3}" -w '%{http_code} %header{content-length}\n' "$1" || echo "000 -"; } | tr -d '\r')
-    [[ "$code" == 200 ]] || return 1
+    local code length checked
+    checked=$(curl -sS --retry 5 --retry-all-errors -o /dev/null -I "${@:3}" -w '%{http_code} %header{content-length}\n' "$1" | tr -d '\r') || die "can't check $1 before upload"
+    read -r code length <<<"$checked"
+    [[ "$code" == 404 ]] && return 1
+    [[ "$code" == 200 ]] || die "$1 answered HTTP $code; not uploading"
     [[ "$length" == "${SIZE[$2]}" ]] || die "$1 is already up with another size; publish a new version"
     note "already there: $2"
   }
@@ -505,11 +508,14 @@ fi
 # ── 1. R2: dshgo-share, dshgo-dl ─────────────────────────────────────────
 step "1/5 R2 $BUCKET/beta/$VERSION/$([[ $DL_ON == 1 ]] && echo ", $DL_BUCKET/download/$VERSION/")"
 # Already up? Same size: skip it (step 4 still checks the bytes). Another size: refuse.
+# Only a completed HEAD 404 permits an upload; a failed check is not absence.
 up() { # URL NAME [curl args…]
-  local code length
+  local code length checked
   # tr: Windows builds of curl end -w output with \r\n.
-  read -r code length < <({ curl -sS --retry 5 --retry-all-errors -o /dev/null -I "${@:3}" -w '%{http_code} %header{content-length}\n' "$1" || echo "000 -"; } | tr -d '\r')
-  [[ "$code" == 200 ]] || return 1
+  checked=$(curl -sS --retry 5 --retry-all-errors -o /dev/null -I "${@:3}" -w '%{http_code} %header{content-length}\n' "$1" | tr -d '\r') || die "can't check $1 before upload"
+  read -r code length <<<"$checked"
+  [[ "$code" == 404 ]] && return 1
+  [[ "$code" == 200 ]] || die "$1 answered HTTP $code; not uploading"
   [[ "$length" == "${SIZE[$2]}" ]] || die "$1 is already up with another size; publish a new version"
   note "already there: $2"
 }
@@ -650,6 +656,7 @@ if [[ $GITHUB == 1 ]]; then
       name=$(basename "$path")
       have=$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | .size][0] // empty' <<<"$info")
       digest=$(jq -r --arg n "$name" '[.assets[] | select(.name == $n) | .digest][0] // empty' <<<"$info")
+      want_digest="sha256:${SHA[$name]:-$(sha256sum "$path" | cut -d' ' -f1)}"
       if [[ -z "$have" ]]; then missing+=("$path")
       elif [[ $GH_DRAFT == 0 && -n "${SHA[$name]:-}" && -z "$digest" ]]; then
         die "$TAG: no digest for the published $name, so it can't be checked before update.json is replaced (older gh such as 2.65 leaves asset digests out of \`release view --json assets\`: upgrade gh)"
@@ -657,7 +664,8 @@ if [[ $GITHUB == 1 ]]; then
         # update.json only carries metadata (notes, routes): a published release always takes the current one.
         replace+=("$path")
       elif [[ "$have" != "$(stat -c %s "$path")" ]] ||
-           [[ $GH_DRAFT == 0 && -n "${SHA[$name]:-}" && -n "$digest" && "$digest" != "sha256:${SHA[$name]}" ]]; then
+           [[ $GH_DRAFT == 1 && -z "$digest" ]] ||
+           [[ -n "$digest" && "$digest" != "$want_digest" ]]; then
         [[ $GH_DRAFT == 1 ]] || die "$TAG is published with another $name; publish a new version"
         replace+=("$path")
       else note "already there: $name"
@@ -734,7 +742,8 @@ if [[ $GITHUB == 1 && $LATEST == 1 ]]; then
   if [[ $DRY == 1 ]]; then plan "GET bytes 0-0 of $GITHUB_DOWNLOAD_BASE/$TAG/$ARM64 (following redirects): of ${SIZE[$ARM64]}"
   else
     for attempt in 1 2 3 4 5 6; do
-      read -r code range < <({ curl -sS -L -r 0-0 -o /dev/null --retry 3 -w '%{http_code} %header{content-range}\n' "$GITHUB_DOWNLOAD_BASE/$TAG/$ARM64" || echo "000 -"; } | tr -d '\r')
+      checked=$(curl -sS -L -r 0-0 -o /dev/null --retry 3 -w '%{http_code} %header{content-range}\n' "$GITHUB_DOWNLOAD_BASE/$TAG/$ARM64" | tr -d '\r') || checked='000 -'
+      read -r code range <<<"$checked"
       [[ "$code" == 206 && "${range##*/}" == "${SIZE[$ARM64]}" ]] && break
       [[ $attempt == 6 ]] && die "$GITHUB_DOWNLOAD_BASE/$TAG/$ARM64 answers $code ($range)"
       sleep 5
@@ -795,7 +804,8 @@ if [[ $MODE == public ]]; then
       cn) want="$CN_URL" ;;
       github) want="$GH_URL" ;;
     esac
-    grep -qF "href=\"/download/get?via=$r&amp;v=$VERSION\"" "$TMP/page.html" || die "the page has no $r button for $VERSION"
+    # The Worker adds &lang= only when the request names a language it keeps.
+    grep -qE "href=\"/download/get\\?via=$r&amp;v=${VERSION//./\\.}(&amp;lang=zh)?\"" "$TMP/page.html" || die "the page has no $r button for $VERSION"
     got=$(curl -sS -o /dev/null -I -w '%header{location}' "$ORIGIN/download/get?via=$r&v=$VERSION" || true)
     [[ "$got" == "$want" ]] || die "the $r button leads to '$got', not $want (are the Worker's CN_BASE_URL and DL_BASE_URL the same?)"
   done

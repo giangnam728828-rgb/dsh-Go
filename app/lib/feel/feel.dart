@@ -15,6 +15,7 @@ import 'dart:io';
 import 'dart:math' show max;
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -121,6 +122,36 @@ class StreamTexture {
   }
 }
 
+/// A shared row's or button's onTap with the tap felt, unless the screen's handler feels the touch
+/// its own way: `InkWell(onTap: feelTap(open))`. [kind] for a firmer one: `feelTap(menu, Haptic.press)`.
+VoidCallback? feelTap(VoidCallback? onTap, [Haptic kind = Haptic.tap]) =>
+    onTap == null ? null : () => Feel.unlessFelt(onTap, kind);
+
+/// A long press's handler, felt firmer: [feelTap] with [Haptic.press].
+VoidCallback? feelPress(VoidCallback? onLongPress) => feelTap(onLongPress, Haptic.press);
+
+/// A checkbox's onChanged with the check felt like a switch: `Checkbox(onChanged: feelCheck(set))`.
+ValueChanged<bool?>? feelCheck(ValueChanged<bool?>? onChanged) => onChanged == null
+    ? null
+    : (value) {
+        Feel.toggle(value ?? false);
+        onChanged(value);
+      };
+
+/// A choice among several picked (a radio, a chip): `onChanged: feelPick(set)`.
+ValueChanged<T>? feelPick<T>(ValueChanged<T>? onChanged) => onChanged == null
+    ? null
+    : (value) {
+        Feel.tick();
+        onChanged(value);
+      };
+
+/// A pull-to-refresh's onRefresh, felt as the pull lets go past its line.
+Future<void> Function() feelRefresh(Future<void> Function() onRefresh) => () {
+  Feel.threshold();
+  return onRefresh();
+};
+
 /// A switch's onChanged with the toggle felt: `Switch(onChanged: feelToggle(set))`.
 ValueChanged<bool>? feelToggle(ValueChanged<bool>? onChanged) => onChanged == null
     ? null
@@ -168,8 +199,47 @@ abstract final class Feel {
 
   static bool _nativeHaptics = false;
   static bool _nativeSounds = false;
-  static Future<void>? _soundsLoading;
+  static final _fineMotor = ValueNotifier(true);
+  static DateTime? _lastDetent;
+
+  /// Haptics asked for so far: [unlessFelt] tells whether a handler asked for one.
+  static int _asked = 0;
+  static bool _probeDone = false;
+  static bool _restDeferred = false;
+  static Future<bool>? _launchLoading;
+  static Future<bool>? _restLoading;
+  static Future<Directory>? _soundsDirFuture;
   static DateTime? _lastTexture;
+
+  static final _restCues = [
+    for (final cue in Cue.values)
+      if (cue != Cue.launch) cue,
+  ];
+
+  /// Precomputed FNV-1a digests for `assets/sounds/*.wav` (kept in sync by
+  /// `app/tool/make_feel_sounds.py` and verified by `test/feel/feel_test.dart`)
+  /// so cold starts can reuse cached WAV files without reading 3 MB from
+  /// [rootBundle] every time.
+  @visibleForTesting
+  static const soundDigests = <Cue, String>{
+    Cue.send: '2a8db7e4',
+    Cue.done: '3845468a',
+    Cue.approval: '991481f9',
+    Cue.question: 'ea6b830a',
+    Cue.error: '579be1ec',
+    Cue.micOn: '179df6b5',
+    Cue.micOff: '6b75ac6e',
+    Cue.launch: 'e83317b',
+    Cue.modeWork: '2650fcbc',
+    Cue.modeCompanion: 'd4725eb2',
+    Cue.modeTavern: 'b582c47a',
+    Cue.on: '69555071',
+    Cue.off: 'f20e2a9b',
+    Cue.press: '4bd1fe5a',
+    Cue.thud: '85c02e36',
+    Cue.stopped: 'b1c01f1b',
+    Cue.settle: 'bf32ca5d',
+  };
 
   /// The launch sound waiting for its file; [hush] drops it.
   static Object? _pendingLaunch;
@@ -180,6 +250,9 @@ abstract final class Feel {
 
   /// The launch sound reached the player.
   static bool _launchLoaded = false;
+
+  /// The remaining non-launch sounds reached the player.
+  static bool _restLoaded = false;
 
   /// Done once the stored choices are read (made as [load] starts): [launch] decides with them.
   static Completer<void>? _prefsLoaded;
@@ -194,9 +267,14 @@ abstract final class Feel {
 
   /// At startup: the stored choices, what the platform can do, the patterns, and the sounds when
   /// they are on (the launch sound first: it is the one wanted soonest).
-  static Future<void> load() async {
+  ///
+  /// When [deferRest] is true, only [Cue.launch] loads immediately; call [loadRestSounds] once the
+  /// first frame / launch settles so the remaining 16 WAVs stay off the cold-start path.
+  static Future<void> load({bool deferRest = false}) async {
     final prefsLoaded = _prefsLoaded = Completer<void>();
     _launchReady = Completer<void>();
+    _restDeferred = deferRest;
+    _probeDone = false;
     try {
       final stored = await SharedPreferences.getInstance();
       prefs.value = FeelPrefs(
@@ -210,6 +288,8 @@ abstract final class Feel {
         final probe = await _channel.invokeMapMethod<String, Object?>('probe');
         _nativeHaptics = probe?['haptics'] == true;
         _nativeSounds = probe?['sounds'] == true;
+        _fineMotor.value = _nativeHaptics && (probe?['motor'] == 'composed' || probe?['motor'] == 'tuned');
+        _probeDone = true;
         if (_nativeSounds) _watchPending();
         if (_nativeHaptics) {
           await _channel.invokeMethod<void>('patterns', {
@@ -219,17 +299,33 @@ abstract final class Feel {
       } on MissingPluginException {
         return;
       }
-      if (prefs.value.sounds) await _loadSounds();
+      if (prefs.value.sounds) {
+        final launchOk = await _loadLaunchSound();
+        if (launchOk && !_restDeferred && prefs.value.sounds) {
+          await _loadRestSounds();
+        }
+      }
     } finally {
       if (!prefsLoaded.isCompleted) prefsLoaded.complete();
       _launchSettled();
     }
   }
 
+  /// Loads the 16 non-launch WAVs deferred by `load(deferRest: true)`. Safe to
+  /// call before or after [load] finishes probing.
+  static Future<void> loadRestSounds() async {
+    _restDeferred = false;
+    if (!_probeDone || !_nativeSounds || !prefs.value.sounds) return;
+    await _loadRestSounds();
+  }
+
   static Future<void> set(FeelPrefs value) async {
     if (!value.haptics) _cancelTimedBeats();
     prefs.value = value;
-    if (value.sounds) unawaited(_loadSounds());
+    if (value.sounds) {
+      _restDeferred = false;
+      unawaited(_loadAllSounds());
+    }
     final stored = await SharedPreferences.getInstance();
     await Future.wait([
       stored.setBool(_hapticsKey, value.haptics),
@@ -242,6 +338,36 @@ abstract final class Feel {
   static void tick() => haptic(Haptic.tick);
   static void tap() => haptic(Haptic.tap);
 
+  /// The closest two [detent]s come: past that the finger is moving too fast to feel each step.
+  static const detentGap = Duration(milliseconds: 35);
+
+  /// A slider (or picker) passed one of its steps.
+  static void detent() {
+    final now = clock.now();
+    final since = _lastDetent == null ? null : now.difference(_lastDetent!);
+    // A clock set back counts as long enough.
+    if (since != null && !since.isNegative && since < detentGap) return;
+    _lastDetent = now;
+    haptic(Haptic.detent);
+  }
+
+  /// A drag crossed the line where letting go acts, or went back over it.
+  static void threshold() => haptic(Haptic.threshold);
+
+  /// Runs a touch's [handler], then feels [kind] unless the handler felt something of its own (a
+  /// jump's tick, a delete's thud, a switch's on): one touch, one beat, the most telling one.
+  static void unlessFelt(VoidCallback handler, [Haptic kind = Haptic.tap]) {
+    final asked = _asked;
+    handler();
+    if (_asked == asked) haptic(kind);
+  }
+
+  /// The motor plays faint, quick beats crisply: a linear one (Android's composition primitives or
+  /// the maker's tuned clicks, the iPhone's Taptic Engine). HarmonyOS's (Flutter's own feedback)
+  /// counts as one. On a rotor the [Haptic.isFine] ones are left out. Listenable: the probe may
+  /// answer after the settings rows are built.
+  static ValueListenable<bool> get fineMotor => _fineMotor;
+
   /// A long press opening a menu, or picking something up.
   static void press() => moment(Haptic.press, Cue.press);
 
@@ -250,6 +376,23 @@ abstract final class Feel {
 
   /// A switch turned [on] or off.
   static void toggle(bool on) => on ? moment(Haptic.on, Cue.on) : moment(Haptic.off, Cue.off);
+
+  /// Something you watched to the end landed: a download, an install, an unpack, a sign-in. Weak
+  /// then strong, and the done chime: the same as a long turn finishing. [once]: one landing shown
+  /// in more than one place (a page and the capsule over it, two screens waiting on one install)
+  /// is felt once within [finishedOnce] when each passes the same key.
+  static void finished({Object? once}) {
+    if (once != null) {
+      final now = clock.now();
+      _finishedAt.removeWhere((_, at) => now.difference(at) >= finishedOnce);
+      if (_finishedAt.containsKey(once)) return;
+      _finishedAt[once] = now;
+    }
+    moment(Haptic.success, Cue.done);
+  }
+
+  static const finishedOnce = Duration(seconds: 5);
+  static final _finishedAt = <Object, DateTime>{};
 
   /// A haptic and its sound together: [cue] where there is one.
   static void moment(Haptic kind, [Cue? sound]) {
@@ -282,7 +425,9 @@ abstract final class Feel {
   }
 
   static void haptic(Haptic kind) {
+    _asked++;
     if (!prefs.value.haptics || !_inFront) return;
+    if (kind.isFine && !_fineMotor.value) return;
     if (_nativeHaptics) {
       unawaited(_channel.invokeMethod<void>('haptic', kind.name).catchError((Object _) {}));
       return;
@@ -344,6 +489,15 @@ abstract final class Feel {
   /// iPhone's silent switch) keeps it quiet.
   static void cue(Cue cue) {
     if (!prefs.value.sounds || !_nativeSounds || !_inFront) return;
+    if (cue != Cue.launch && !_restLoaded && (_restDeferred || _restLoading != null)) {
+      unawaited(() async {
+        await loadRestSounds();
+        if (_restLoaded && prefs.value.sounds && _nativeSounds && _inFront) {
+          await _channel.invokeMethod<void>('play', cue.file).catchError((Object _) {});
+        }
+      }());
+      return;
+    }
     unawaited(_channel.invokeMethod<void>('play', cue.file).catchError((Object _) {}));
   }
 
@@ -407,47 +561,84 @@ abstract final class Feel {
     _ => false,
   };
 
+  static Future<void> _loadAllSounds() async {
+    final launchOk = await _loadLaunchSound();
+    if (launchOk && prefs.value.sounds) await _loadRestSounds();
+  }
+
   // A full or unwritable cache, or a sound or player that wouldn't load: no sounds this time;
   // turning them on again retries.
-  static Future<void> _loadSounds() => _soundsLoading ??= _readSounds().then<void>(
+  static Future<bool> _loadLaunchSound() => _launchLoading ??= _readSounds(const [Cue.launch]).then<bool>(
     (ok) {
-      if (!ok) _soundsLoading = null;
+      if (!ok) _launchLoading = null;
       _launchSettled();
+      return ok;
     },
     onError: (Object _) {
-      _soundsLoading = null;
+      _launchLoading = null;
       _launchSettled();
+      return false;
     },
   );
 
+  static Future<bool> _loadRestSounds() => _restLoading ??= _readSounds(_restCues).then<bool>(
+    (ok) {
+      if (ok) {
+        _restLoaded = true;
+      } else {
+        _restLoading = null;
+      }
+      return ok;
+    },
+    onError: (Object _) {
+      _restLoading = null;
+      return false;
+    },
+  );
+
+  @visibleForTesting
+  static Future<Directory> Function()? debugCacheDir;
+
+  static Future<Directory> _ensureSoundsDir() => _soundsDirFuture ??= () async {
+    final base = await (debugCacheDir ?? getApplicationCacheDirectory)();
+    final dir = Directory('${base.path}/sounds');
+    await dir.create(recursive: true);
+    return dir;
+  }().catchError((Object error, StackTrace stack) {
+    _soundsDirFuture = null;
+    Error.throwWithStackTrace(error, stack);
+  });
+
   /// The native players read files: each sound goes to the cache once, named by what is in it, and
   /// is written whole before it takes that name.
-  static Future<bool> _readSounds() async {
+  static Future<bool> _readSounds(Iterable<Cue> batch) async {
     if (!_nativeSounds) return true;
     try {
-      final dir = Directory('${(await getApplicationCacheDirectory()).path}/sounds');
-      await dir.create(recursive: true);
-      // The launch sound alone first: the launch screen wants it within a few hundred ms.
-      final order = [Cue.launch, ...Cue.values.where((c) => c != Cue.launch)];
-      for (final batch in [order.take(1), order.skip(1)]) {
-        final files = <String, String>{};
-        for (final cue in batch) {
-          final data = await rootBundle.load('assets/sounds/${cue.file}.wav');
-          final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-          final file = File('${dir.path}/${cue.file}-${_digest(bytes)}.wav');
-          if (!file.existsSync()) {
-            final part = File('${file.path}.part');
-            await part.writeAsBytes(bytes, flush: true);
-            await part.rename(file.path);
+      final dir = await _ensureSoundsDir();
+      final files = <String, String>{};
+      for (final cue in batch) {
+        final known = soundDigests[cue];
+        if (known != null) {
+          final cached = File('${dir.path}/${cue.file}-$known.wav');
+          if (await cached.exists()) {
+            files[cue.file] = cached.path;
+            continue;
           }
-          files[cue.file] = file.path;
         }
-        await _channel.invokeMethod<void>('load', files);
-        // The first batch is the launch sound alone.
-        if (files.containsKey(Cue.launch.file)) {
-          _launchLoaded = true;
-          _launchSettled();
+        final data = await rootBundle.load('assets/sounds/${cue.file}.wav');
+        final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+        final file = File('${dir.path}/${cue.file}-${_digest(bytes)}.wav');
+        if (!await file.exists()) {
+          final part = File('${file.path}.part');
+          await part.writeAsBytes(bytes, flush: true);
+          await part.rename(file.path);
         }
+        files[cue.file] = file.path;
+      }
+      await _channel.invokeMethod<void>('load', files);
+      if (files.containsKey(Cue.launch.file)) {
+        _launchLoaded = true;
+        _launchSettled();
       }
       return true;
     } on FileSystemException {
@@ -465,15 +656,27 @@ abstract final class Feel {
   }
 
   @visibleForTesting
-  static void debugReset({bool native = false}) {
+  static String debugDigest(Uint8List bytes) => _digest(bytes);
+
+  @visibleForTesting
+  static void debugReset({bool native = false, bool fineMotor = true}) {
     prefs.value = const FeelPrefs();
+    _fineMotor.value = fineMotor;
+    _lastDetent = null;
     _nativeHaptics = native;
     _nativeSounds = native;
-    _soundsLoading = native ? Future.value() : null;
+    _probeDone = native;
+    _restDeferred = false;
+    _launchLoading = native ? Future.value(true) : null;
+    _restLoading = native ? Future.value(true) : null;
+    _soundsDirFuture = null;
+    debugCacheDir = null;
     _lastTexture = null;
+    _finishedAt.clear();
     _pendingLaunch = null;
     _launchReady = native ? (Completer<void>()..complete()) : null;
     _launchLoaded = native;
+    _restLoaded = native;
     _lifecycle?.dispose();
     _lifecycle = null;
     _prefsLoaded = null;

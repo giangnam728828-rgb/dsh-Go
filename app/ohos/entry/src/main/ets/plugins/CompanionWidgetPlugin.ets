@@ -1,4 +1,4 @@
-// 未经目标 SDK / 真机核实。仅数据后端，不代表桌面页面/profile 已注册。
+// Data backend for the companion desktop widget (FormAbility & profile registration live separately).
 import common from '@ohos.app.ability.common';
 import { FlutterPlugin, FlutterPluginBinding, MethodCall, MethodCallHandler, MethodChannel, MethodResult } from '@ohos/flutter_ohos';
 import { WidgetValue, WidgetValues, widgetPatch } from '../companion/CompanionWidgetData';
@@ -36,10 +36,12 @@ export default class CompanionWidgetPlugin implements FlutterPlugin, MethodCallH
     if (patch === undefined) { result.success(null); return; }
     const context: common.ApplicationContext | undefined = this.context;
     if (!context) { result.error('ohos_widget_detached', '卡片数据通道已关闭。', null); return; }
+    const bound: boolean = patch.has('memoryArchiveId');
     this.pending.add(result);
     CompanionWidgetStore.at(context.filesDir).transact(patch, (values: WidgetValues): Promise<void> =>
-      publishCompanionWidgets(context.applicationInfo.name, values)).then((): void => {
-      if (this.pending.delete(result)) result.success(null);
+      publishCompanionWidgets(context.applicationInfo.name, values)).then((accepted: boolean): void => {
+      // Legacy, unbound updates keep their original success response.
+      if (this.pending.delete(result)) result.success(accepted && !bound ? null : accepted);
     }, (): void => {
       if (this.pending.delete(result)) result.error('ohos_widget_update', '伙伴卡片数据保存或刷新失败。', null);
     });

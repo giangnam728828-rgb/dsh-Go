@@ -9,8 +9,7 @@ import 'package:dsh_remote/dsh_remote.dart'
         RemoteDshWebGrant,
         RemoteHostSession,
         RemoteRpcException,
-        RemoteTunnelCarrier,
-        defaultDshWebTunnelDomains;
+        RemoteTunnelCarrier;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -23,6 +22,7 @@ import '../../common/empty_view.dart';
 import '../../plugins/islands/island_platform.dart';
 import '../../shell/page_frame.dart';
 import '../../theme/app_icons.dart';
+import '../../theme/glass.dart';
 import '../../web/web_view_guard.dart';
 import 'remote_web_error.dart';
 
@@ -40,13 +40,13 @@ class RemoteWebPage extends StatefulWidget {
     super.key,
     required this.carrier,
     required this.session,
-    this.trustedTunnelDomains = defaultDshWebTunnelDomains,
+    this.trustedTunnelDomains,
     this.leading,
   });
 
   final RemoteTunnelCarrier carrier;
   final RemoteHostSession session;
-  final Set<String> trustedTunnelDomains;
+  final Set<String>? trustedTunnelDomains;
 
   /// 网页模式: the native handle, in the back button's seat (the page is the
   /// app's home).
@@ -78,6 +78,7 @@ class _RemoteWebView extends ConsumerStatefulWidget {
 class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
   late final RemoteDshWeb _web;
   late final WebViewGuard _guard;
+  late final AppLifecycleListener _lifecycle;
   StreamSubscription<RemoteConnectionState>? _states;
   StreamSubscription<RemoteHostSession>? _sessions;
   WebViewController? _controller;
@@ -86,6 +87,8 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
   bool _openRequested = false;
   bool _ended = false;
   bool _ready = false;
+  bool _routeVisible = true;
+  bool _appHidden = false;
   String? _errorCode;
 
   /// The session was still live when the page failed: 重试 can open again.
@@ -101,6 +104,20 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
     super.initState();
     _web = RemoteDshWeb(_session, trustedTunnelDomains: widget.page.trustedTunnelDomains);
     _guard = WebViewGuard(onGone: (_) => _end('WEB_RENDERER_GONE'));
+    _appHidden = switch (WidgetsBinding.instance.lifecycleState) {
+      AppLifecycleState.hidden || AppLifecycleState.paused => true,
+      _ => false,
+    };
+    _lifecycle = AppLifecycleListener(
+      onHide: () {
+        _appHidden = true;
+        _syncPause();
+      },
+      onShow: () {
+        _appHidden = false;
+        _syncPause();
+      },
+    );
     ref.listenManual(readListLiveConnectionProvider, (_, next) {
       if (!identical(next?.client.carrier, _carrier)) _end('CONNECTION_NOT_FOUND');
     });
@@ -116,9 +133,17 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _routeVisible = TickerMode.valuesOf(context).enabled;
+    _syncPause();
     if (_started) return;
     _started = true;
     unawaited(_start(Theme.of(context).brightness == Brightness.dark));
+  }
+
+  void _syncPause() {
+    if (_ended) return;
+    final pause = !_routeVisible || _appHidden;
+    unawaited(pause ? _guard.pause() : _guard.resume());
   }
 
   /// The Noise session this page opened on is still the live one.
@@ -244,9 +269,14 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
   }
 
   bool _allows(String value) {
-    if (_ended || _root == null) return false;
+    final root = _root;
+    if (_ended || root == null) return false;
     final uri = Uri.tryParse(value);
-    return uri != null && uri.scheme == 'https' && uri.userInfo.isEmpty && !uri.hasPort && uri.origin == _root!.origin;
+    return uri != null &&
+        uri.userInfo.isEmpty &&
+        uri.scheme == root.scheme &&
+        uri.host == root.host &&
+        uri.port == root.port;
   }
 
   /// The exchange page itself, until the tunnel answers: loaded with the
@@ -321,7 +351,7 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
     unawaited(_sessions?.cancel());
     unawaited(_closeLease());
     _retireView();
-    _guard.dispose();
+    _lifecycle.dispose();
     super.dispose();
   }
 
@@ -335,55 +365,57 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
         // the old page's cleanup and then have its new lease revoked.
         if (didPop) _end('WEB_SESSION_ENDED');
       },
-      child: AppPage(
-        title: l10n.remoteWebTitle,
-        showLargeTitle: false,
-        padBottom: false,
-        leading: widget.page.leading,
-        actions: [
-          GlassIconButton(
-            icon: AppIcons.refresh,
-            tooltip: l10n.remoteWebRefresh,
-            onPressed: _ready && !_ended ? () => unawaited(_refresh()) : null,
-          ),
-        ],
-        slivers: [
-          SliverFillRemaining(
-            hasScrollBody: _errorCode == null,
-            child: SafeArea(
-              top: false,
-              child: _errorCode != null
-                  ? Padding(
-                      padding: const EdgeInsets.only(bottom: 80),
-                      child: Center(
-                        child: EmptyView(
-                          icon: AppIcons.webApp,
-                          title: l10n.remoteWebFailed,
-                          message: remoteWebErrorText(l10n, _errorCode!),
-                          actionLabel: _canRetry ? l10n.commonRetry : null,
-                          onAction: _canRetry ? widget.onRetry : null,
-                        ),
-                      ),
-                    )
-                  : Stack(
-                      children: [
-                        if (controller != null && _root != null) WebViewWidget(controller: controller),
-                        if (!_ready)
-                          Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const CircularProgressIndicator(),
-                                const SizedBox(height: 16),
-                                Text(l10n.remoteWebOpening),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
+      child: GlassOverNativeView(
+        child: AppPage(
+          title: l10n.remoteWebTitle,
+          showLargeTitle: false,
+          padBottom: false,
+          leading: widget.page.leading,
+          actions: [
+            GlassIconButton(
+              icon: AppIcons.refresh,
+              tooltip: l10n.remoteWebRefresh,
+              onPressed: _ready && !_ended ? () => unawaited(_refresh()) : null,
             ),
-          ),
-        ],
+          ],
+          slivers: [
+            SliverFillRemaining(
+              hasScrollBody: _errorCode == null,
+              child: SafeArea(
+                top: false,
+                child: _errorCode != null
+                    ? Padding(
+                        padding: const EdgeInsets.only(bottom: 80),
+                        child: Center(
+                          child: EmptyView(
+                            icon: AppIcons.webApp,
+                            title: l10n.remoteWebFailed,
+                            message: remoteWebErrorText(l10n, _errorCode!),
+                            actionLabel: _canRetry ? l10n.commonRetry : null,
+                            onAction: _canRetry ? widget.onRetry : null,
+                          ),
+                        ),
+                      )
+                    : Stack(
+                        children: [
+                          if (controller != null && _root != null) WebViewWidget(controller: controller),
+                          if (!_ready)
+                            Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const CircularProgressIndicator(),
+                                  const SizedBox(height: 16),
+                                  Text(l10n.remoteWebOpening),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -14,8 +14,8 @@ export function createUsage(now = Date.now) {
   let days = new Map();
 
   function day() {
+    if (performance.now() >= lease) return;
     const at = now();
-    if (at >= lease) return;
     const key = dayAt(at);
     for (const date of days.keys()) if (date < dayAt(at - 7 * 86400000)) days.delete(date);
     if (!days.has(key)) days.set(key, { counts: vector(13), values: vector(10), plugins: vector(16) });
@@ -25,6 +25,8 @@ export function createUsage(now = Date.now) {
   function observe(event) {
     const committed = event.type === 'assistant/message';
     if (!committed && event.type !== 'assistant/attempt') return;
+    // Screen lines mirror an earlier reply without starting another model call.
+    if (committed && event.data?.message?.id?.startsWith('screen:')) return;
     const stats = day();
     if (!stats) return;
     const { counts, values } = stats;
@@ -71,7 +73,7 @@ export function createUsage(now = Date.now) {
   }
 
   function beginPlugin() {
-    if (now() >= lease) return () => {};
+    if (performance.now() >= lease) return () => {};
     const owner = epoch;
     const wall = performance.now();
     let settled = false;
@@ -96,7 +98,7 @@ export function createUsage(now = Date.now) {
       epoch = randomUUID();
       days.clear();
     } else {
-      lease = now() + LEASE;
+      lease = performance.now() + LEASE;
       day();
     }
     return { v: 1, epoch, days: Object.fromEntries(days) };

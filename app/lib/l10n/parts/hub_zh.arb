@@ -7,6 +7,8 @@
   "hubSessionChangedFiles": "改动文件",
   "hubSessionTrajectoryHint": "每一轮的步骤和用时会排在这里",
   "hubSessionLoadEarlier": "加载更早的轮次",
+  "hubSessionShowInChat": "在对话中查看",
+  "hubSessionShowSteps": "查看步骤",
   "hubSessionError": "出错",
   "hubSessionInterrupted": "被中断",
   "hubSessionOutputLimit": "达到输出上限",
@@ -76,7 +78,7 @@
   "hubSettingsOrApiKey": "或填写 API Key",
   "hubPluginShare": "分享插件",
   "hubPluginDetails": "插件详情",
-  "hubPluginFeatured": "dshfind 推荐",
+  "hubPluginFeatured": "编辑推荐",
   "hubPluginWebOnly": "仅网页版",
   "hubPluginStars": "星标",
   "hubPluginSource": "来源",
@@ -383,6 +385,9 @@
   "easterEggBadgeVoyagerTitle": "远海造访者",
   "easterEggBadgeVoyagerDesc": "造访过 chimneys.ai 海岸，或连接过远方主机",
   "easterEggBadgeVoyagerHint": "线索：点开上方 chimneys.ai 逛逛，或连接一台远程主机",
+  "easterEggBadgeWorkshopTitle": "工坊创作者",
+  "easterEggBadgeWorkshopDesc": "你的创意工坊作品已上架，分享给更多船长了",
+  "easterEggBadgeWorkshopHint": "线索：在「创意工坊」投稿并通过审核，点亮创作者印记",
   "stargazerBadgeTitle": "星海同行者",
   "stargazerBadgeDesc": "在 GitHub 为 DSH Go 点亮星光 · 已镌刻 @{login}",
   "@stargazerBadgeDesc": {
@@ -440,5 +445,96 @@
   "stargazerForgedBody": "这枚星章已常驻在关于页与深海藏品匣中；下次去伙伴小屋看看，她也有一句悄悄话想对你说。",
   "stargazerEngravedAccount": "镌刻署名",
   "stargazerEngravedDate": "点星纪年",
-  "stargazerSwitchAccount": "切换 GitHub 账号"
+  "stargazerSwitchAccount": "切换 GitHub 账号",
+  "whaleIslandTitle": "鲸屿 · 3D 盒庭",
+  "whaleIslandNumberedTitle": "第 {serialNo} 号鲸屿",
+  "@whaleIslandNumberedTitle": {
+    "placeholders": {
+      "serialNo": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandCardLitPendingSubtitle": "暖灯已亮 · 同步领取你的全球鲸屿编号",
+  "whaleIslandOneTapStarCta": "一键前往点 Star，领取我的专属鲸屿",
+  "whaleIslandVerifyNowSignedIn": "已点过 Star？立即核验 @{login}",
+  "@whaleIslandVerifyNowSignedIn": {
+    "placeholders": {
+      "login": {
+        "type": "String"
+      }
+    }
+  },
+  "whaleIslandVerifyNowConnect": "已点过 Star？连接 GitHub 立即领取",
+  "whaleIslandReturnGuideSignedIn": "点完 Star 切回应用，将自动为你核验并刻上专属编号",
+  "whaleIslandReturnGuideSignIn": "点完 Star 回来后，一步连接 GitHub 即可领取全球唯一编号",
+  "whaleIslandDaysTogether": "同行 {days} 天",
+  "@whaleIslandDaysTogether": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandMoodNight": "深夜",
+  "whaleIslandMoodSunset": "落日",
+  "whaleIslandMoodMorning": "清晨",
+  "whaleIslandCamOverview": "全览",
+  "whaleIslandCamWhale": "小鲸鱼",
+  "whaleIslandCamPlaque": "铭牌",
+  "whaleIslandSyncNumber": "同步鲸屿编号",
+  "whaleIslandSyncingNumber": "正在领取全球鲸屿编号…",
+  "whaleIslandClaimSyncError": "Star 已核验成功！鲸屿发号服务暂时未连上，可随时轻点「同步鲸屿编号」补领全球顺号。",
+  "whaleIslandClaimUnauthorized": "GitHub 登录态已失效，请重新连接后同步鲸屿编号。",
+  "whaleIslandStageLoading": "正在点亮 3D 鲸屿暖灯…",
+  "whaleIslandStageUnavailable": "3D 鲸屿引擎暂时无法加载，可稍后重试。",
+  "whaleIslandZeroScopeNote": "零仓库写权限 · 仅核验公开点星状态",
+  "whaleIslandUnlockCelebration": "欢迎回家，第 {serialNo} 号鲸屿的主人",
+  "@whaleIslandUnlockCelebration": {
+    "placeholders": {
+      "serialNo": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandStatsScarcity": "{claimed} 位观星者已入驻 · 下一顺号 NO. {nextSerial}",
+  "@whaleIslandStatsScarcity": {
+    "placeholders": {
+      "claimed": {
+        "type": "int"
+      },
+      "nextSerial": {
+        "type": "String"
+      }
+    }
+  },
+  "whaleIslandSettingsEntryTitle": "鲸屿 · 专属 3D 小屋",
+  "whaleIslandSettingsEntryUnlit": "点 Star 领取专属编号",
+  "whaleIslandEntryValueUnlit": "点 Star 领取",
+  "whaleIslandSettingsEntryLit": "第 {serial} 号鲸屿 · 进入 360° 盒庭",
+  "@whaleIslandSettingsEntryLit": {
+    "placeholders": {
+      "serial": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandStarPromptCardTitle": "点亮 Star，领走你的全球唯一 3D 小屋",
+  "whaleIslandStarPromptCardSub": "829,440 种绝版组合 · 专属金属浮雕编号铭牌",
+  "whaleIslandStarPromptPreviewBtn": "先逛 3D 小屋",
+  "whaleIslandPosterBtn": "卡片",
+  "whaleIslandPosterTitle": "鲸屿卡片",
+  "whaleIslandPosterSave": "保存到相册",
+  "whaleIslandPosterShare": "分享卡片",
+  "whaleIslandPosterSaved": "已保存到相册",
+  "whaleIslandPosterSaveFailed": "保存失败，可改用系统分享",
+  "whaleIslandPosterUnlitHint": "点亮 Star，领取你的编号",
+  "whaleIslandCardUnnumbered": "鲸屿 · 待编号",
+  "whaleIslandCardPalette": "卡片配色",
+  "whaleIslandCardVerseCreamStudio": "午后的光落在画布上，\n什么都不急。",
+  "whaleIslandCardVerseMidnightGalaxy": "夜很深的时候，\n星星和灯都还醒着。",
+  "whaleIslandCardVerseForestLetter": "信写到一半，\n窗外的树又绿了一些。",
+  "whaleIslandCardVerseSunsetAmber": "太阳落下去的时候，\n屋子亮了起来。",
+  "whaleIslandCardVerseDeepseaCabin": "舱外是很深的海，\n舱里是很暖的灯。",
+  "whaleIslandCardVerseSakuraLoft": "茶凉了一半，\n花还在落。"
 }

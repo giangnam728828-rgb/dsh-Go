@@ -6,6 +6,7 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { extname, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+export { parseJsonc } from './jsonc.mjs';
 
 export const PET_ID = 'workshop-local-pet';
 export const KEEP_ID = 'workshop-local-keep';
@@ -15,7 +16,7 @@ export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const ACCOUNT_ORIGIN = 'https://github.com';
 // Synthetic OAuth App id: shows the configured var reaching capabilities; no GitHub app exists.
 export const REHEARSAL_CLIENT_ID = 'Iv1.local_rehearsal';
-export const REHEARSAL_PREVIEW = { schema: 1, sources: ['pet-idle', 'companion-preview'], format: 'png',
+export const REHEARSAL_PREVIEW = { schema: 1, sources: ['pet-idle', 'companion-preview', 'theme-preview'], format: 'png',
   maxWidth: 512, maxHeight: 512, maxPixels: 262144, maxBytes: 2097152 };
 
 export function check(value, code) {
@@ -52,11 +53,6 @@ export function loopbackOrigin(value) {
     !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash,
   'expected_numeric_loopback_https_origin');
   return url.origin;
-}
-
-export function parseJsonc(source) {
-  return JSON.parse(source.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, text => text.startsWith('"') ? text : '')
-    .replace(/,(\s*[}\]])/g, '$1'));
 }
 
 export function localConfig(worker, original, githubApi, { uploads = true, companion = true, port }) {

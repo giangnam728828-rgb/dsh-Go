@@ -104,7 +104,7 @@ class TavernCharacter {
   /// `first_mes` first, then `alternate_greetings`.
   final List<String> greetings;
 
-  /// The card's own regex scripts and 酒馆助手 scripts (roleplay-compat.md §6.1).
+  /// The card's own regex scripts and 酒馆助手 scripts (docs/design/roleplay.md).
   final int regexCount;
   final int scriptCount;
   final bool hasLorebook;
@@ -489,7 +489,7 @@ class TavernModelConfig {
   final String model;
 
   /// DeepSeek's own API: ST's DeepSeek post-processing and `/beta` prefix
-  /// continuation (roleplay-compat.md §3.4). False: a plain OpenAI-compatible
+  /// continuation (docs/design/roleplay.md). False: a plain OpenAI-compatible
   /// endpoint.
   final bool deepseek;
   final bool thinking;
@@ -838,6 +838,10 @@ abstract interface class Tavern {
   /// Newest first; all characters when [characterId] is null.
   Stream<List<TavernChatSummary>> watchChats({String? characterId});
 
+  /// When the person sent their own messages, in [from, to), across every
+  /// chat; messages that came in with an imported chat are left out.
+  Future<List<DateTime>> sentTimes(DateTime from, DateTime to);
+
   /// A new chat whose first message is greeting [greeting] (0 = `first_mes`).
   Future<String> createChat(String characterId, {int greeting = 0});
 
@@ -1152,6 +1156,12 @@ abstract interface class Tavern {
 
   Future<TavernPresetSelection> presetSelection({String? chatId});
   Future<void> setDefaultPreset(String? presetId);
+
+  /// Changes numeric fields of the default preset, seeding the ST default if
+  /// absent. Consecutive edits can share one copy-on-write save while the
+  /// batch is still queued. Once a batch has started, later edits save a
+  /// separate record so previously published library records stay intact.
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields);
 
   /// Clears the legacy inline chat preset. Null restores default inheritance;
   /// this differs from setSettings({'preset': null}), which selects ST defaults.

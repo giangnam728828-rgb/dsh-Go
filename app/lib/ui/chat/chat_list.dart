@@ -37,6 +37,7 @@ import '../common/bleed.dart';
 import '../common/fluid_bits.dart';
 import '../common/smooth_size.dart';
 import '../common/ui_trace.dart';
+import '../features/feature_format.dart' show formatWhen;
 import '../pets/pet_perch.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
@@ -46,6 +47,7 @@ import 'chat_rows_cache.dart';
 import 'media/media_paths.dart';
 import 'composer_toast.dart';
 import 'dsh_ui/dsh_ui.dart';
+import 'model_sheet.dart' show shortModelName;
 import 'render/markdown_image.dart';
 import 'trajectory_sheet.dart';
 import 'turn_summary.dart' show forgetToolSummaries;
@@ -56,6 +58,7 @@ import 'widgets/attachments.dart';
 import 'widgets/background_task_notice.dart';
 import 'widgets/change_card.dart';
 import 'widgets/command_row.dart';
+import 'widgets/message_stamp.dart';
 import 'widgets/notice_row.dart';
 import 'widgets/question_card.dart';
 import 'widgets/stream_motion.dart';
@@ -65,8 +68,10 @@ import 'widgets/turn_footnote.dart';
 import 'widgets/turn_process.dart';
 import 'widgets/user_bubble.dart';
 
+part 'chat_list_landing.dart';
+
 /// Sends [text] with [images] in conversation [sessionId] (a fork just made).
-typedef ResendPrompt = Future<void> Function(String sessionId, String text, List<DraftAttachment> images);
+typedef ResendPrompt = Future<void> Function(String sessionId, String text, List<DraftAttachment> images, {bool send});
 
 /// 消息列表:最新在底部,流式时跟随,用户上翻后不打扰。
 ///
@@ -140,8 +145,8 @@ class ChatList extends ConsumerStatefulWidget {
 
   /// 「重新回答」: called once the fork that ends just before the last prompt
   /// is open and selected, with that prompt's text and images; the screen
-  /// sends them there (and puts them back into the composer if that fails).
-  /// Null leaves the action out.
+  /// sends them there (and puts them back into the composer if that fails,
+  /// or straight away when [send] is false). Null leaves the action out.
   final ResendPrompt? onResend;
 
   /// 「引用」 on a reply (all of it, or a passage picked in 「选择文字」); the
@@ -160,11 +165,18 @@ class ChatList extends ConsumerStatefulWidget {
   ConsumerState<ChatList> createState() => _ChatListState();
 }
 
-class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderStateMixin {
+class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMixin, _Landing {
+  /// A failed turn is being run again (see [_noticeAction]).
+  bool _rerunning = false;
+
+  @override
   late final _scroll = _TopBoundedScrollController(_leadingBoundary, _prependCorrection);
+  @override
   final _centerKey = GlobalKey();
+  @override
   final _beforeKey = GlobalKey();
   final _historyKey = GlobalKey();
+  @override
   double _anchorPixels = 0;
 
   // A centered viewport clamps its leading extent to <= 0. With a short
@@ -321,10 +333,11 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     p.jumpTo(p.pixels + gap * (1 - math.exp(-seconds / _glideSeconds)));
   }
 
-  /// 回到底部按钮 / 新内容角标。用 notifier 而不是 setState:
-  /// 显隐翻转不该重建整个列表。
+  /// 回到底部按钮 / 新内容角标与未读数。用 notifier 而不是 setState:
+  /// 显隐翻转与未读累加不该重建整个列表。
   final _showJump = ValueNotifier<bool>(false);
   final _hasNew = ValueNotifier<bool>(false);
+  final _newCount = ValueNotifier<int>(0);
 
   _JumpToBottom? _jump;
 
@@ -334,7 +347,13 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
         state.questions.length + state.approvals.where((a) => !state.autoAnswered.contains(a.eventId)).length;
     final button = _jump;
     if (button != null && button.waiting == waiting) return button;
-    return _jump = _JumpToBottom(visible: _showJump, hasNew: _hasNew, waiting: waiting, onTap: jumpToBottom);
+    return _jump = _JumpToBottom(
+      visible: _showJump,
+      hasNew: _hasNew,
+      newCount: _newCount,
+      waiting: waiting,
+      onTap: jumpToBottom,
+    );
   }
 
   /// before 段最后一行的主键;null = before 段为空。首次加载完成时确定。
@@ -345,8 +364,10 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
   String? _snapPaddingKey;
 
   // 行派生缓存:输入不变就不重算。
+  @override
   List<ChatRow> _rows = const [];
   final _rowCache = ChatRowsCache();
+  @override
   Map<String, int> _index = const {};
   Object? _rowsInputs;
   Set<String> _autoAnswered = const {};
@@ -365,6 +386,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
   /// ([_deriveRows]), the motion duration and the language ([build]), the
   /// fork / regenerate marks ([_clearBuiltRows]) and which callbacks are given
   /// ([didUpdateWidget]).
+  static const _maxBuiltRows = 128;
   final Map<String, ({ChatRow row, double gap, bool divided, int? slot, Widget widget})> _built = {};
   SliverList? _historySliver;
   Duration? _builtMotion;
@@ -442,6 +464,8 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     _scroll.dispose();
     _showJump.dispose();
     _hasNew.dispose();
+    _newCount.dispose();
+    _disposeLanding();
     super.dispose();
   }
 
@@ -554,9 +578,26 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     _snapNext = true;
     _stopGlide();
     _hasNew.value = false;
+    _newCount.value = 0;
     _showJump.value = false;
     _follow();
   }
+
+  @override
+  void _leaveBottom() {
+    _stopGlide();
+    _pinned = false;
+    _goingUp = false;
+    _followWaiting = false;
+  }
+
+  @override
+  void _startAt(int index) => setState(() {
+    // Null: no row before the center, everything after it.
+    _splitKey = index == 0 ? null : _rows[index - 1].key;
+    _splitChosen = true;
+    _historySliver = null;
+  });
 
   void _reportScrolledUnder(ScrollMetrics m) {
     final target = widget.scrolledUnder;
@@ -658,7 +699,10 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     // every tiny scroll/layout oscillation around 160.
     final far = !_atBottom(_showJump.value ? 24 : 160);
     if (_showJump.value != far) _showJump.value = far;
-    if (!far) _hasNew.value = false;
+    if (!far) {
+      _hasNew.value = false;
+      _newCount.value = 0;
+    }
     _maybeLoadOlder(metrics);
   }
 
@@ -695,6 +739,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       }
     }
     final changed = !identical(s, previous);
+    final cwd = ref.read(chatProvider(widget.sessionId).notifier).header?.cwd;
     _builtState = s;
     final inputs = (
       foldTurns,
@@ -708,11 +753,15 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       s.autoAnswered,
       s.commands,
       s.turns,
+      cwd,
     );
     if (_rowsInputs == inputs) {
       // Nothing the rows are made of changed, but what they read from the
-      // controller (branch points, reply ids) may have.
-      if (changed) _forgetBuiltRows();
+      // controller (branch points, reply ids) may have — unless a live draft is
+      // streaming (metadata/status publishes keep its historical widgets).
+      if (changed && !(s.running && s.items.isNotEmpty && ChatRowsCache.isLiveDraft(s.items.last))) {
+        _forgetBuiltRows();
+      }
       return;
     }
     _rowsInputs = inputs;
@@ -721,6 +770,8 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     final previousRows = _rows;
     final previousKeys = _index;
     final previousSplit = _split;
+    final hadSplit = _splitChosen;
+    final hadPending = previousRows.any((row) => row is PendingRow);
     final previousOldest = _oldestRowSeq;
     _oldestRowSeq = s.items
         .map(
@@ -769,7 +820,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     }
     _autoAnswered = s.autoAnswered;
     if (!identical(previousKeys, _index)) {
-      _markFresh(previousKeys, hadPending: previousRows.any((row) => row is PendingRow), loading: s.loading);
+      _markFresh(previousKeys, hadPending: hadPending, loading: s.loading);
     }
 
     if (s.pending.length > _lastPendingCount) {
@@ -777,7 +828,10 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       _pinned = true;
       _goingUp = false;
       _followNow = true;
-      _afterFrame(() => _hasNew.value = false);
+      _afterFrame(() {
+        _hasNew.value = false;
+        _newCount.value = 0;
+      });
     }
     _lastPendingCount = s.pending.length;
 
@@ -842,9 +896,64 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
 
     if (_pinned) {
       _follow();
-    } else if (_rows.length != previousLength || s.running) {
-      _afterFrame(() => _hasNew.value = true);
+    } else {
+      final added = !s.loading && hadSplit
+          ? _countAddedTrailingRows(
+              previousKeys,
+              previousRows: previousRows,
+              hadPending: hadPending,
+              prependedOldest: prepended ? previousOldest : null,
+            )
+          : 0;
+      if (added > 0 || (!prepended && _rows.length != previousLength) || s.running) {
+        _afterFrame(() {
+          if (_pinned) return;
+          _hasNew.value = true;
+          if (added > 0) _newCount.value += added;
+        });
+      }
     }
+  }
+
+  /// 统计本次派生在底端（`_split` 之后）真正新增的消息行数，用于非贴底未读计数。
+  /// 顶部拉取更早历史、合并工具组、收起回合过程与流式同消息续写均不重复累加。
+  int _countAddedTrailingRows(
+    Map<String, int> previous, {
+    required List<ChatRow> previousRows,
+    required bool hadPending,
+    int? prependedOldest,
+  }) {
+    Set<String>? previousFoldedKeys;
+    for (final row in previousRows) {
+      if (row is TurnProcessRow) {
+        final keys = previousFoldedKeys ??= <String>{};
+        for (final child in row.rows) {
+          keys.add(child.key);
+        }
+      }
+    }
+    var added = 0;
+    for (var i = _split; i < _rows.length; i++) {
+      final row = _rows[i];
+      if (previous.containsKey(row.key)) continue;
+      if (previousFoldedKeys != null && previousFoldedKeys.contains(row.key)) continue;
+      final counts = switch (row) {
+        PendingRow() ||
+        AssistantRow() ||
+        ToolCallRow() ||
+        NoticeRowData() ||
+        ApprovalRow() ||
+        QuestionRow() ||
+        ChangeCardRow() ||
+        ArtifactCardRow() ||
+        CommandNoticeRow() => true,
+        TurnFootnoteRow(:final trace) => prependedOldest == null || trace.startSeq >= prependedOldest,
+        UserRow() => !hadPending,
+        _ => false,
+      };
+      if (counts) added++;
+    }
+    return added;
   }
 
   /// Drafts trail the list (no seq yet).
@@ -910,6 +1019,11 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
   void _locateOpeningVersion(ChatState s, ChatReveal reveal) {
     if (s.loading || _readingVersionHistory) return;
     final key = _openingVersionKey(reveal);
+    if (key != null && reveal.toTurn) {
+      _openingVersion = null;
+      _afterFrame(() => unawaited(_landOn(key)));
+      return;
+    }
     if (key != null) {
       if (_splitKey != key) _historySliver = null;
       _splitChosen = true;
@@ -996,6 +1110,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     return null;
   }
 
+  @override
   int get _split {
     final key = _splitKey;
     if (key == null) return 0;
@@ -1125,8 +1240,15 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       if (_pinned) _follow();
     });
     // Back in the app to read a result (a finished phone task): the newest line.
+    // A turn picked in this conversation's trajectory: found (loading older
+    // pages if it must) on the next build, then landed on.
     ref.listen(chatRevealProvider, (_, reveal) {
-      if (reveal?.sessionId == widget.sessionId && reveal?.promptSeq == null) jumpToBottom();
+      if (reveal == null || reveal.sessionId != widget.sessionId) return;
+      if (reveal.promptSeq == null) return jumpToBottom();
+      if (reveal.toTurn && reveal.host == ref.read(activeHostProvider)) {
+        setState(() => _openingVersion = reveal);
+        _afterFrame(() => ref.read(chatRevealProvider.notifier).consumeVersion(reveal));
+      }
     });
     return MarkdownImageScope(
       sessionId: widget.sessionId,
@@ -1153,65 +1275,67 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
 
           return Stack(
             children: [
-              Listener(
-                onPointerDown: (_) {
-                  _fingers++;
-                  _openingVersion = null;
-                  // The list stops where it is, under the finger.
-                  if (_gliding) {
-                    _stopGlide();
-                    _followWaiting = true;
-                  }
-                  _held = true;
-                },
-                onPointerUp: (_) => _onFingerUp(),
-                onPointerCancel: (_) => _onFingerUp(),
-                child: NotificationListener<ScrollMetricsNotification>(
-                  onNotification: _onMetrics,
-                  child: NotificationListener<ScrollNotification>(
-                    onNotification: _onScroll,
-                    child: CustomScrollView(
-                      controller: _scroll,
-                      physics: _physics,
-                      // Material's stretch indicator moves the painted first
-                      // row even while clamping physics holds its pixels.
-                      scrollBehavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
-                      center: _centerKey,
-                      anchor: anchor,
-                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-                      slivers: [
-                        SliverToBoxAdapter(child: SizedBox(height: widget.topInset + AppSpace.sm)),
-                        SliverToBoxAdapter(
-                          key: _historyKey,
-                          child: _HistoryHeader(
-                            loading: s.loadingOlder || (s.loading && rows.isEmpty),
-                            hasMore: s.hasMoreHistory,
+              _veiled(
+                Listener(
+                  onPointerDown: (_) {
+                    _fingers++;
+                    _openingVersion = null;
+                    // The list stops where it is, under the finger.
+                    if (_gliding) {
+                      _stopGlide();
+                      _followWaiting = true;
+                    }
+                    _held = true;
+                  },
+                  onPointerUp: (_) => _onFingerUp(),
+                  onPointerCancel: (_) => _onFingerUp(),
+                  child: NotificationListener<ScrollMetricsNotification>(
+                    onNotification: _onMetrics,
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: _onScroll,
+                      child: CustomScrollView(
+                        controller: _scroll,
+                        physics: _physics,
+                        // Material's stretch indicator moves the painted first
+                        // row even while clamping physics holds its pixels.
+                        scrollBehavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
+                        center: _centerKey,
+                        anchor: anchor,
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                        slivers: [
+                          SliverToBoxAdapter(child: SizedBox(height: widget.topInset + AppSpace.sm)),
+                          SliverToBoxAdapter(
+                            key: _historyKey,
+                            child: _HistoryHeader(
+                              loading: s.loadingOlder || (s.loading && rows.isEmpty),
+                              hasMore: s.hasMoreHistory,
+                            ),
                           ),
-                        ),
-                        _historySliver ??= SliverList(
-                          key: _beforeKey,
-                          delegate: SliverChildBuilderDelegate(
-                            (context, i) => _buildRow(split - 1 - i),
-                            childCount: split,
-                            findChildIndexCallback: (key) {
-                              final i = key is ValueKey<String> ? _index[key.value] : null;
-                              return i == null || i >= split ? null : split - 1 - i;
-                            },
+                          _historySliver ??= SliverList(
+                            key: _beforeKey,
+                            delegate: SliverChildBuilderDelegate(
+                              (context, i) => _buildRow(split - 1 - i),
+                              childCount: split,
+                              findChildIndexCallback: (key) {
+                                final i = key is ValueKey<String> ? _index[key.value] : null;
+                                return i == null || i >= split ? null : split - 1 - i;
+                              },
+                            ),
                           ),
-                        ),
-                        SliverList(
-                          key: _centerKey,
-                          delegate: _ForwardRowDelegate(
-                            (context, i) => _buildRow(split + i, forward: (context: context, slot: i)),
-                            childCount: rows.length - split,
-                            findChildIndexCallback: (key) {
-                              final i = key is ValueKey<String> ? _index[key.value] : null;
-                              return i == null || i < split ? null : i - split;
-                            },
+                          SliverList(
+                            key: _centerKey,
+                            delegate: _ForwardRowDelegate(
+                              (context, i) => _buildRow(split + i, forward: (context: context, slot: i)),
+                              childCount: rows.length - split,
+                              findChildIndexCallback: (key) {
+                                final i = key is ValueKey<String> ? _index[key.value] : null;
+                                return i == null || i < split ? null : i - split;
+                              },
+                            ),
                           ),
-                        ),
-                        SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
-                      ],
+                          SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1246,6 +1370,10 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
         built.gap == gap &&
         built.divided == divided &&
         built.slot == forward?.slot) {
+      if (_built.length >= _maxBuiltRows ~/ 2) {
+        _built.remove(row.key);
+        _built[row.key] = built;
+      }
       return built.widget;
     }
     if (!reusable) {
@@ -1260,7 +1388,9 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
         ? makeRow()
         : SliverChildBuilderDelegate((_, _) => makeRow()).build(forward.context, forward.slot)!;
     if (reusable && body != null) {
+      _built.remove(row.key);
       _built[row.key] = (row: row, gap: gap, divided: divided, slot: forward?.slot, widget: frame);
+      if (_built.length > _maxBuiltRows) _built.remove(_built.keys.first);
     }
     return frame;
   }
@@ -1443,6 +1573,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     final prompt = branchable && widget.onResend != null
         ? regenerablePrompt(ref.read(chatProvider(widget.sessionId)), item)
         : null;
+    final stamp = _Landing._replyStamp(item);
     final message = AssistantMessage(
       item: item,
       showActions: showActions,
@@ -1452,6 +1583,8 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       regenerating: _regeneratingId == item.id,
       onQuote: widget.onQuote == null ? null : _quote,
       footnote: footnote == null ? null : _footnote(footnote),
+      onTap: stamp == null ? null : () => _toggleStamp(item.key),
+      stamp: stamp == null ? null : MessageStampLine(id: item.key, open: _stamp, label: stamp),
     );
     // Always in a scope, so a reply that grows a visual block keeps its
     // State; only replies that carry one pay for working out whether it can
@@ -1460,7 +1593,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     return DshUiScope(
       sessionId: widget.sessionId,
       messageId: item.id,
-      state: !item.text.contains('dsh-ui') && !item.text.contains('{')
+      state: !item.text.contains('dsh-ui') && !item.text.contains('dsh-app') && !item.text.contains('{')
           ? DshUiState.expired
           : dshUiStateFor(
               items: s.items,
@@ -1546,6 +1679,12 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       if (outcome == null || !current()) return;
       await _recordVersion(host, prompt, outcome);
       if (!current()) return;
+      // Prompts the fork may have inherited would go out with this one.
+      if (outcome.queueStateUnknown) {
+        _openFork(outcome, messenger, appL10n.chatRegenerateQueueUnknown);
+        unawaited(resend(outcome.sessionId, withoutAppNotes(prompt.text), images, send: false));
+        return;
+      }
       _openFork(outcome, messenger, appL10n.chatRegeneratedInNewChat);
       unawaited(resend(outcome.sessionId, prompt.text, images));
     } finally {
@@ -1597,7 +1736,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     unawaited(ref.read(sessionsProvider.notifier).refresh());
     current.select(outcome.sessionId);
     final left = outcome.leftQueued;
-    final text = left == 0 ? message : appL10n.chatForkQueuedLeft(message, left);
+    final text = outcome.queueStateUnknown || left == 0 ? message : appL10n.chatForkQueuedLeft(message, left);
     void back() => current.select(source);
     if (widget.onToast case final toast?) {
       toast(text, actionLabel: appL10n.chatReturnToOriginal, onAction: back);
@@ -1647,6 +1786,24 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       return widget.onSwitchModel == null ? null : (label: appL10n.chatSwitchModel, onPressed: _switchModel);
     }
     if (s.pending.isNotEmpty) return null;
+    // DSH 0.3 主机能把它点名的这一轮原地再跑一次,不多发一条消息。
+    if (s.conversationContinuation == notice.seq) {
+      final chat = ref.read(chatProvider(widget.sessionId).notifier);
+      final retry = notice.kind == 'error';
+      // The label turns to say it is on its way; the Host's next frame takes
+      // the notice's button away once the turn runs again.
+      return (
+        label: _rerunning
+            ? (retry ? appL10n.chatRetrying : appL10n.chatContinuing)
+            : (retry ? appL10n.commonRetry : appL10n.commonContinue),
+        onPressed: () async {
+          if (_rerunning) return;
+          setState(() => _rerunning = true);
+          await chat.continueFailedTurn();
+          if (mounted) setState(() => _rerunning = false);
+        },
+      );
+    }
     final turn = s.turns.where((turn) => turn.endSeq == notice.seq).firstOrNull;
     if (turn == null) return null;
     UserChatItem? prompt;
@@ -1720,7 +1877,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     });
   }
 
-  Widget _userBubble(UserChatItem item) {
+  Widget _userBubble(String key, UserChatItem item) {
     final bubble = UserBubble(
       text: withoutAppNotes(item.text),
       attachments: item.images.isEmpty && item.files.isEmpty
@@ -1728,6 +1885,8 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
           : SentAttachments.echoed(sessionId: widget.sessionId, images: item.images, files: item.files),
       onEdit: widget.onEditPrompt == null ? null : () => _editPrompt(item),
       onQuote: widget.onQuote == null ? null : _quote,
+      onTap: () => _toggleStamp(key),
+      stamp: MessageStampLine(id: key, open: _stamp, label: () => formatWhen(item.time), end: true),
     );
     if (!_hasVersions) return bubble;
     return Column(
@@ -1741,8 +1900,14 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
 
   Widget _rowContent(ChatRow row) {
     return switch (row) {
-      UserRow(:final item) when dshUiReplyChip(item.text) != null => DshUiReplyChip(label: dshUiReplyChip(item.text)!),
-      UserRow(:final item) => _userBubble(item),
+      UserRow(:final item, :final key) => LandingGlow(
+        id: key,
+        glow: _glow,
+        child: switch (dshUiReplyChip(item.text)) {
+          final chip? => DshUiReplyChip(label: chip),
+          null => _userBubble(key, item),
+        },
+      ),
       PendingRow(:final prompt) => _pendingBubble(prompt),
       AssistantRow(:final item, :final showActions, :final footnote) => _reply(item, showActions, footnote),
       TurnFootnoteRow(:final trace) => Bleed(
@@ -1797,7 +1962,9 @@ class _VersionNavigation extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final family = ref.watch(replyVersionsProvider).value;
     if (family == null || family.host != ref.watch(activeHostProvider)) return const SizedBox.shrink();
-    final anchor = ref.watch(chatProvider(sessionId).select((s) => _versionAnchor(s, seq, afterReply: afterReply)));
+    final anchor = ref.watch(
+      _versionAnchorsProvider(sessionId).select((anchors) => afterReply ? anchors.byReply[seq] : anchors.byPrompt[seq]),
+    );
     if (anchor == null) return const SizedBox.shrink();
     final known = ref.watch(hostSessionsProvider);
     final archived = ref.read(sessionsProvider.notifier).archivedSessions.map((session) => session.sessionId).toSet();
@@ -1850,31 +2017,111 @@ class _VersionNavigation extends ConsumerWidget {
   }
 }
 
-({int promptSeq, bool hasReply})? _versionAnchor(ChatState state, int seq, {required bool afterReply}) {
-  int? prompt, reply;
-  for (final item in state.items) {
-    if (item is UserChatItem) {
-      if (afterReply ? item.seq > seq : prompt == seq) break;
-      prompt = item.seq;
-      reply = null;
-    } else if (item is AssistantChatItem &&
-        !item.screenLine &&
-        !item.streaming &&
-        !item.interrupted &&
-        item.text.trim().isNotEmpty) {
-      reply = item.seq ?? reply;
+typedef _VersionAnchor = ({int promptSeq, bool hasReply});
+
+bool _isStreamingDraftItem(ChatItem item) => switch (item) {
+  AssistantChatItem(:final seq, :final streaming) => seq == null && streaming,
+  ToolChatItem(:final seq) => seq == null,
+  _ => false,
+};
+
+/// Precomputed prompt/reply version anchors for one session, rebuilt only when
+/// `turns` or the durable prefix of `items` changes (never on 32ms draft deltas).
+class _VersionAnchors {
+  const _VersionAnchors(this.byPrompt, this.byReply);
+
+  final Map<int, _VersionAnchor> byPrompt;
+  final Map<int, _VersionAnchor> byReply;
+
+  factory _VersionAnchors.from(ChatState state) {
+    final byPrompt = <int, _VersionAnchor>{};
+    final byReply = <int, _VersionAnchor>{};
+    final turns = state.turns;
+
+    // Build sorted, merged closed [startSeq, endSeq] intervals of finished turns
+    // once in O(T) (O(T log T) if out of order), then query each reply in O(log T).
+    final finished = <(int, int)>[];
+    var sorted = true;
+    var prevStart = 0;
+    for (final turn in turns) {
+      final end = turn.endSeq;
+      if (end == null || end < turn.startSeq) continue;
+      if (finished.isNotEmpty && turn.startSeq < prevStart) sorted = false;
+      prevStart = turn.startSeq;
+      finished.add((turn.startSeq, end));
     }
+    if (!sorted) {
+      finished.sort((a, b) => a.$1.compareTo(b.$1));
+    }
+    final merged = <(int, int)>[];
+    for (final span in finished) {
+      if (merged.isEmpty || span.$1 > merged.last.$2) {
+        merged.add(span);
+      } else if (span.$2 > merged.last.$2) {
+        merged[merged.length - 1] = (merged.last.$1, span.$2);
+      }
+    }
+
+    bool inFinishedTurn(int seq) {
+      var lo = 0;
+      var hi = merged.length - 1;
+      while (lo <= hi) {
+        final mid = (lo + hi) >> 1;
+        final span = merged[mid];
+        if (seq < span.$1) {
+          hi = mid - 1;
+        } else if (seq > span.$2) {
+          lo = mid + 1;
+        } else {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    int? prompt;
+    int? reply;
+    void flush() {
+      final p = prompt;
+      if (p == null) return;
+      final r = reply;
+      final anchor = (promptSeq: p, hasReply: r != null && inFinishedTurn(r));
+      byPrompt.putIfAbsent(p, () => anchor);
+      if (r != null) byReply[r] = anchor;
+    }
+
+    for (final item in state.items) {
+      if (item is UserChatItem) {
+        flush();
+        prompt = item.seq;
+        reply = null;
+      } else if (item is AssistantChatItem &&
+          !item.screenLine &&
+          !item.streaming &&
+          !item.interrupted &&
+          item.text.trim().isNotEmpty) {
+        reply = item.seq ?? reply;
+      }
+    }
+    flush();
+    return _VersionAnchors(byPrompt, byReply);
   }
-  if (prompt == null || (afterReply ? reply != seq : prompt != seq)) return null;
-  final candidate = reply;
-  final hasReply =
-      candidate != null &&
-      state.turns.any((turn) {
-        final end = turn.endSeq;
-        return end != null && turn.startSeq <= candidate && candidate <= end;
-      });
-  return (promptSeq: prompt, hasReply: hasReply);
 }
+
+final _versionAnchorsProvider = Provider.autoDispose.family<_VersionAnchors, String>((ref, sessionId) {
+  ref.watch(
+    chatProvider(sessionId).select((s) {
+      final items = s.items;
+      var durableCount = items.length;
+      while (durableCount > 0 && _isStreamingDraftItem(items[durableCount - 1])) {
+        durableCount--;
+      }
+      final lastDurable = durableCount > 0 ? items[durableCount - 1] : null;
+      return (s.turns, durableCount, lastDurable);
+    }),
+  );
+  return _VersionAnchors.from(ref.read(chatProvider(sessionId)));
+});
 
 /// Intercept only the focused question editor's original reveal request,
 /// before the centered scroll view can misclassify it as already visible.
@@ -1959,14 +2206,22 @@ class _HistoryHeader extends StatelessWidget {
 /// 同规格);离开期间有新内容加主色角标。有待确认的审批 / 提问时换成一枚
 /// 同高的胶囊。两种形态之间交叉淡变。
 class _JumpToBottom extends StatelessWidget {
-  const _JumpToBottom({required this.visible, required this.hasNew, required this.waiting, required this.onTap});
+  const _JumpToBottom({
+    required this.visible,
+    required this.hasNew,
+    required this.newCount,
+    required this.waiting,
+    required this.onTap,
+  });
 
   final ValueListenable<bool> visible;
   final ValueListenable<bool> hasNew;
+  final ValueListenable<int> newCount;
   final int waiting;
   final VoidCallback onTap;
 
   static const _size = 44.0;
+  static const _fluidOffset = 10.0;
 
   @override
   Widget build(BuildContext context) {
@@ -1976,6 +2231,7 @@ class _JumpToBottom extends StatelessWidget {
     final dsh = DshColors.of(context);
     final quick = AppMotion.of(context, AppMotion.quick);
     final fluid = AppMotion.fluid(context);
+    final popDuration = AppMotion.of(context, AppMotion.popCurve.duration);
 
     final pill = GlassSurface(
       key: const ValueKey('waiting'),
@@ -1993,7 +2249,7 @@ class _JumpToBottom extends StatelessWidget {
             children: [
               Icon(AppIcons.approval, size: 18, color: dsh.warning),
               const SizedBox(width: 8),
-              Text(l10n.chatWaitingCount(waiting), style: AppType.tabular(theme.textTheme.labelLarge!)),
+              RollingCount(l10n.chatWaitingCount(waiting), style: AppType.tabular(theme.textTheme.labelLarge!)),
               const SizedBox(width: 4),
               Icon(AppIcons.scrollToBottom, size: 18, color: colors.onSurfaceVariant),
             ],
@@ -2017,26 +2273,53 @@ class _JumpToBottom extends StatelessWidget {
               child: Center(child: Icon(AppIcons.scrollToBottom, size: 22, color: colors.onSurface)),
             ),
           ),
-          // 角标圆心落在圆钮 45° 的边上(离右上角 22·(1−cos45°) ≈ 6.4)。
+          // 无新增计数但有流式续写时，角标圆心落在圆钮 45° 的边上(离右上角 22·(1−cos45°) ≈ 6.4)。
           Positioned(
             top: 2,
             right: 2,
             child: ValueListenableBuilder<bool>(
               valueListenable: hasNew,
-              builder: (context, fresh, _) => AnimatedScale(
-                scale: fresh ? 1 : 0,
-                duration: fluid && fresh ? AppMotion.popCurve.duration : quick,
-                curve: fluid && fresh ? AppMotion.popCurve : AppMotion.std,
-                child: Container(
-                  width: 9,
-                  height: 9,
-                  decoration: BoxDecoration(
-                    color: colors.primary,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: colors.surface, width: 1.5),
-                  ),
-                ),
+              builder: (context, fresh, _) => ValueListenableBuilder<int>(
+                valueListenable: newCount,
+                builder: (context, count, _) {
+                  final showDot = fresh && count == 0;
+                  return AnimatedScale(
+                    scale: showDot ? 1 : 0,
+                    duration: fluid && showDot ? popDuration : quick,
+                    curve: fluid && showDot ? AppMotion.popCurve : AppMotion.std,
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: colors.primary,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: colors.surface, width: 1.5),
+                      ),
+                    ),
+                  );
+                },
               ),
+            ),
+          ),
+          // 非贴底收到新消息行时显示未读数小徽章（>99 记 99+），灵动档滚动数字。
+          Positioned(
+            top: -4,
+            right: -4,
+            child: ValueListenableBuilder<int>(
+              valueListenable: newCount,
+              builder: (context, count, _) {
+                final showBadge = count > 0;
+                return AnimatedScale(
+                  scale: showBadge ? 1 : 0.9,
+                  duration: fluid && showBadge ? popDuration : quick,
+                  curve: fluid && showBadge ? AppMotion.popCurve : AppMotion.enter,
+                  child: AnimatedOpacity(
+                    opacity: showBadge ? 1 : 0,
+                    duration: quick,
+                    child: showBadge ? _UnreadCountBadge(count: count) : const SizedBox.shrink(),
+                  ),
+                );
+              },
             ),
           ),
         ],
@@ -2045,27 +2328,79 @@ class _JumpToBottom extends StatelessWidget {
 
     return ValueListenableBuilder<bool>(
       valueListenable: visible,
-      builder: (context, show, _) => PetAvoid(
-        active: show,
-        child: IgnorePointer(
-          ignoring: !show,
-          child: AnimatedScale(
-            scale: show ? 1 : (fluid ? 0.6 : 0.8),
-            duration: fluid && show ? AppMotion.popCurve.duration : quick,
-            curve: fluid && show ? AppMotion.popCurve : AppMotion.enter,
-            child: AnimatedOpacity(
-              opacity: show ? 1 : 0,
-              duration: quick,
-              child: Semantics(
-                button: true,
-                label: waiting > 0 ? l10n.chatWaitingBackToBottom(waiting) : l10n.chatBackToBottom,
-                excludeSemantics: true,
-                onTap: onTap,
-                child: AnimatedSwitcher(
+      builder: (context, show, _) {
+        final offsetY = fluid && !show ? _fluidOffset : 0.0;
+        return PetAvoid(
+          active: show,
+          child: IgnorePointer(
+            ignoring: !show,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: offsetY),
+              duration: fluid && show ? popDuration : quick,
+              curve: fluid && show ? AppMotion.popCurve : AppMotion.exit,
+              builder: (context, dy, child) => Transform.translate(offset: Offset(0, dy), child: child),
+              child: AnimatedScale(
+                scale: show ? 1 : (fluid ? 0.6 : 0.8),
+                duration: fluid && show ? popDuration : quick,
+                curve: fluid && show ? AppMotion.popCurve : AppMotion.enter,
+                child: AnimatedOpacity(
+                  opacity: show ? 1 : 0,
                   duration: quick,
-                  layoutBuilder: (current, previous) =>
-                      Stack(alignment: Alignment.centerRight, children: [...previous, ?current]),
-                  child: waiting > 0 ? pill : circle,
+                  child: Semantics(
+                    button: true,
+                    label: waiting > 0 ? l10n.chatWaitingBackToBottom(waiting) : l10n.chatBackToBottom,
+                    excludeSemantics: true,
+                    onTap: onTap,
+                    child: AnimatedSwitcher(
+                      duration: quick,
+                      layoutBuilder: (current, previous) =>
+                          Stack(alignment: Alignment.centerRight, children: [...previous, ?current]),
+                      child: waiting > 0 ? pill : circle,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 回到底部圆钮右上角的紧凑未读数徽章（超 99 记 `99+`）。
+class _UnreadCountBadge extends StatelessWidget {
+  const _UnreadCountBadge({required this.count});
+
+  final int count;
+
+  static const _height = 18.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final label = count > 99 ? '99+' : '$count';
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: _height, minHeight: _height, maxHeight: _height),
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: colors.primary,
+          shape: StadiumBorder(side: BorderSide(color: colors.surface, width: 1.5)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 5),
+          child: Center(
+            widthFactor: 1,
+            child: RollingCount(
+              label,
+              textScaler: TextScaler.noScaling,
+              style: AppType.tabular(
+                theme.textTheme.labelSmall!.copyWith(
+                  fontSize: 10.5,
+                  color: colors.onPrimary,
+                  fontWeight: FontWeight.w600,
+                  height: 1,
                 ),
               ),
             ),

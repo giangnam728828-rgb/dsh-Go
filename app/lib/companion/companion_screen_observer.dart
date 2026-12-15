@@ -41,6 +41,7 @@ class CompanionScreenObserver {
   late final void Function() _cancelCallback;
   StreamSubscription<dynamic>? _subscription;
   Timer? _timer;
+  int _timerSeconds = 0;
   Timer? _captureRetry;
   int _captureRetrySeconds = 0;
   String? _retryPackage;
@@ -54,6 +55,7 @@ class CompanionScreenObserver {
   bool _validating = false;
   bool _reducedPower = false;
   bool _inactive = false;
+  bool? _interactive;
   int _generation = 0;
   String? _inFlightSample;
   String? _lastReadPackage;
@@ -105,23 +107,50 @@ class CompanionScreenObserver {
   void setReducedPower(bool value) {
     if (_disposed || _reducedPower == value) return;
     _reducedPower = value;
-    _timer?.cancel();
-    _timer = null;
     _schedule();
   }
 
-  /// Ticks only while watching is switched on: with it off (the default) the
-  /// resident owner would otherwise wake every 2 s for nothing. A mute has no
-  /// native event when it ends, so ticks go on through it. Native inactivity
-  /// also has no universal wake event; a slow text probe discovers recovery.
+  /// Android's overlay channel pushes screen-interactive state; when false,
+  /// polling stops completely instead of waking every 30 s. When null, keep
+  /// the 30 s inactive fallback.
+  void setInteractive(bool? value) {
+    if (_disposed || _interactive == value) return;
+    _interactive = value;
+    if (value == true) _inactive = false;
+    _schedule();
+  }
+
+  bool get _muted => (state.value['muted_until_ms'] as num? ?? 0) > DateTime.now().millisecondsSinceEpoch;
+
+  /// Ticks only while watching is active and neither muted nor screen-off:
+  /// `_scheduleMuteEnd()` wakes when a mute expires, and `setInteractive(true)`
+  /// wakes when Android reports the screen is interactive again. While an
+  /// in-flight sample is active (`_sampling`), keep the 2 s validation timer
+  /// until the sample settles.
   void _schedule() {
-    if (_active && state.value['enabled'] == true && state.value['resident_active'] == true) {
-      final seconds = _inactive ? 30 : _reducedPower ? 4 : 2;
-      _timer ??= Timer.periodic(Duration(seconds: seconds), (_) => unawaited(_tick()));
-    } else {
+    final wantTimer =
+        _active &&
+        !_disposed &&
+        state.value['enabled'] == true &&
+        state.value['resident_active'] == true &&
+        (_sampling || (!_muted && _interactive != false));
+    if (!wantTimer) {
       _timer?.cancel();
       _timer = null;
+      _timerSeconds = 0;
+      return;
     }
+    final seconds = _sampling
+        ? 2
+        : _inactive
+        ? 30
+        : _reducedPower
+        ? 4
+        : 2;
+    if (_timer != null && _timerSeconds == seconds) return;
+    _timer?.cancel();
+    _timerSeconds = seconds;
+    _timer = Timer.periodic(Duration(seconds: seconds), (_) => unawaited(_tick()));
   }
 
   void stop() {
@@ -129,6 +158,7 @@ class CompanionScreenObserver {
     _inactive = false;
     _timer?.cancel();
     _timer = null;
+    _timerSeconds = 0;
     _cancel();
     unawaited(
       _channel
@@ -314,8 +344,10 @@ class CompanionScreenObserver {
       _muteEnd = Timer(Duration(milliseconds: quietMs.ceil()), () {
         if (_disposed) return;
         state.value = Map<String, Object?>.unmodifiable({...state.value});
-        // Early after the wall clock went back: wait for the deadline again.
+        // Early after the wall clock went back: wait for the deadline again;
+        // once expired, re-arm the sampling timer that was paused during mute.
         _scheduleMuteEnd();
+        _schedule();
       });
     }
   }
@@ -341,7 +373,7 @@ class CompanionScreenObserver {
     _visionStatus(_visionFailures > 1 ? 'failed' : 'available');
   }
 
-  Future<CompanionScreenVisionRoute?> _refreshVision() async {
+  Future<CompanionScreenVisionRoute?> _refreshVision({void Function()? onPrepared}) async {
     if (_disposed || _inactive || _captureRetry != null) return null;
     final settings = state.value;
     final generation = _generation;
@@ -354,6 +386,7 @@ class CompanionScreenObserver {
       return null;
     }
     if (_visionFailures < 2) _visionStatus('checking');
+    onPrepared?.call();
     final route = await agent.prepareScreenVision(settings);
     if (_disposed || generation != _generation || settings['generation'] != state.value['generation']) return null;
     _visionStatus(route?.available == true ? (_visionFailures > 1 ? 'failed' : 'available') : 'unavailable');
@@ -364,12 +397,15 @@ class CompanionScreenObserver {
   // This callback only drops the sample; it never cancels the Agent again.
   void _retireSample() {
     _generation++;
+    _sampling = false;
+    _validating = false;
     _inFlightSample = null;
     _emptyText = null;
     _captureRetry?.cancel();
     _captureRetry = null;
     _captureRetrySeconds = 0;
     _retryPackage = null;
+    _schedule();
   }
 
   void _cancel() {
@@ -544,7 +580,9 @@ class CompanionScreenObserver {
     } on Object {
       valid = false;
     } finally {
-      _validating = false;
+      if (generation == _generation) {
+        _validating = false;
+      }
     }
     if (!valid && generation == _generation && _inFlightSample == sample) _cancel();
   }
@@ -574,8 +612,6 @@ class CompanionScreenObserver {
   void _setInactive(bool value) {
     if (_inactive == value) return;
     _inactive = value;
-    _timer?.cancel();
-    _timer = null;
     _schedule();
   }
 
@@ -613,17 +649,16 @@ class CompanionScreenObserver {
       await _checkInFlight();
       return;
     }
-    if (agent.running) return;
+    if (_interactive == false || agent.running) return;
     _sampling = true;
     final generation = _generation;
     String? sampledToken;
     String? sampledPackage;
     String? outcome;
     try {
-      if (await isPresenting?.call() ?? false) return;
-      if (!_enabled || generation != _generation || agent.running) return;
       if (_captureRetry != null || !_pace.cheapDue(agent.screenElapsedMs)) {
-        // A package switch can end a blocked capture's backoff or a completed glance's wait.
+        // A package switch can end a blocked capture's backoff or a completed
+        // glance's wait; check foreground package before querying overlay.status().
         final retry = _captureRetry;
         final app = await _foregroundPackage(generation);
         if (app == null || app == (retry != null ? _retryPackage : _lastReadPackage)) return;
@@ -635,11 +670,14 @@ class CompanionScreenObserver {
           _captureRetrySeconds = 0;
         }
       }
+      if (await isPresenting?.call() ?? false) return;
+      if (!_enabled || generation != _generation || agent.running) return;
       // Capability discovery sends no model request or screen data. Capture
       // pixels only after that explicit route is supported; other routes keep
       // the original text path before any model handoff occurs.
-      final vision = await _refreshVision();
-      if (await isPresenting?.call() ?? false) return;
+      var preparedVision = false;
+      final vision = await _refreshVision(onPrepared: () => preparedVision = true);
+      if (preparedVision && (await isPresenting?.call() ?? false)) return;
       if (!_enabled || generation != _generation || agent.running || (vision != null && !vision.isCurrent())) return;
       final sample = await _channel.invokeMapMethod<String, Object?>(
         'companionScreenSample',
@@ -732,21 +770,30 @@ class CompanionScreenObserver {
         'op': 'note', 'scene': reading.scene, 'generation': state.value['generation'],
       }).then(_stateReply());
       if (!_enabled || generation != _generation) return;
-      // Check the scope before using cached words. Acknowledging a visible line must not need another archive read.
-      final historyScope = agent.screenHistoryScope;
-      if (!companionScreenHistoryMatches(_quipHistoryScope, historyScope)) _pace.clearQuips();
-      _quipHistoryScope = historyScope;
+      // Check the scope before using cached words.
       bool isNewLine(String text) {
+        final scope = agent.screenHistoryScope;
+        if (!companionScreenHistoryMatches(_quipHistoryScope, scope)) _pace.clearQuips();
+        _quipHistoryScope = scope;
         final words = companionScreenLineWords(text);
         return _pace.quipIsNew(
           words,
           now: agent.screenElapsedMs,
-          earlierRepeats: () => agent.screenLineRepeats(words),
+          historyRepeats: (displayed) => agent.screenLineRepeats(words, displayed: displayed),
         );
       }
-      void presented(String text) {
+      void presented(String text, String id) {
         outcome = 'shown';
-        _pace.shown(agent.screenElapsedMs, reading, quip: false, text: text);
+        final scope = _quipHistoryScope;
+        int? nextSeq;
+        try {
+          // A peer can commit while the surface is acknowledging this display.
+          if (scope != null) nextSeq = scope.owner.store.archive['next_seq']! as int;
+        } on Object {
+          // A failed archive read must still count the line the person saw,
+          // with an unknown frontier rather than one read before the display.
+        }
+        _pace.shown(agent.screenElapsedMs, reading, quip: false, text: text, id: id, nextSeq: nextSeq);
       }
       var attemptedQuip = false;
       if (_pace.quipDue(agent.screenElapsedMs, reading, userBusy: sample['busy'] != false) &&
@@ -759,6 +806,11 @@ class CompanionScreenObserver {
         if (await isPresenting?.call() ?? false) return;
         if (!await _valid(token, generation, requireIdle: _pace.waitsForIdle(reading))) return;
         if (!_enabled || generation != _generation || agent.running) return;
+        // A second owner may save or correct the same line while the overlay is answering.
+        if (_quipHistoryScope != agent.screenHistoryScope && !isNewLine(reading.quip)) {
+          outcome = 'skipped';
+          return;
+        }
         attemptedQuip = true;
         await agent.presentScreenQuip(
           text: reading.quip,
@@ -769,7 +821,7 @@ class CompanionScreenObserver {
           app: context['app_label'] as String?,
           saw: reading.saw,
           scene: reading.scene,
-          onShown: presented,
+          onShownOriginal: presented,
         );
         if (outcome == 'shown') return;
       }
@@ -798,7 +850,7 @@ class CompanionScreenObserver {
               _enabled &&
               generation == _generation,
           lineRepeats: (text) => repeatedAside = !isNewLine(text),
-          onShown: presented,
+          onShownOriginal: presented,
           onFailure: (reason) {
             failure = reason;
           },
@@ -835,8 +887,11 @@ class CompanionScreenObserver {
           // A failed native acknowledgement cannot erase a line already shown.
         }
       }
-      if (generation == _generation) _inFlightSample = null;
-      _sampling = false;
+      if (generation == _generation) {
+        _inFlightSample = null;
+        _sampling = false;
+        _schedule();
+      }
     }
   }
 }

@@ -32,6 +32,19 @@ export function nativeDescriptorAlias(fd, thread, serial) {
 }
 
 export function installModules(paths, inventory = { schema: 1, files: {} }) {
+  // Substitute only the immutable bundled provider entries, keeping Loader's
+  // original names, effective user configuration and reload/disposal lifecycle.
+  const providers = new Map([
+    ['dsh-fs-local', 'fs-provider.mjs'],
+    ['dsh-working-directory', 'cwd-provider.mjs'],
+    ['dsh-sandbox-policy', 'policy-provider.mjs'],
+    ['dsh-skill-filesystem', 'skills-provider.mjs'],
+    ['dsh-host-directory-picker-browse', 'directory-picker-provider.mjs'],
+  ].map(([name, adapter]) => [
+    paths.toHost(`/opt/dsh/node_modules/@deepseek-ai/${name}/lib/index.js`),
+    new URL(adapter, import.meta.url).href,
+  ]));
+  const providerParents = new Set([...providers.values()].map(fileURLToPath));
   if (inventory?.schema !== 1 || !inventory.files || typeof inventory.files !== 'object' || Array.isArray(inventory.files)) {
     throw identityError(new Error('native module inventory is missing or invalid'));
   }
@@ -52,7 +65,7 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
   const sameContents = (a, b) => sameIdentity(a, b) && a.size === b.size &&
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 
-  function withFile(file, use) {
+  function withFile(file, use, { preCheck = false } = {}) {
     const canonical = current(file);
     let fd;
     try {
@@ -61,14 +74,15 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
       fd = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const fdPath = `/proc/self/fd/${fd}`;
       const before = fstatSync(fd, { bigint: true });
+      if (!before.isFile()) throw identityError();
       function check() {
         // The kernel's open descriptor, not another cached pathname lookup,
         // identifies the bytes. Deleted/replaced paths fail closed as well.
-        if (!before.isFile() || allowed(readlinkSync(fdPath)) !== canonical ||
+        if (allowed(readlinkSync(fdPath)) !== canonical ||
             current(file) !== canonical || !sameContents(before, fstatSync(fd, { bigint: true })) ||
             !sameIdentity(before, statSync(file, { bigint: true }))) throw identityError();
       }
-      check();
+      if (preCheck) check();
       const result = use(fd, canonical);
       check();
       return result;
@@ -89,7 +103,18 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
         }
       } else if (specifier.startsWith('/')) specifier = paths.toHost(specifier);
       const result = nextResolve(specifier, context);
-      if (result.url?.startsWith('file:')) current(fileURLToPath(result.url));
+      if (result.url?.startsWith('file:')) {
+        const file = current(fileURLToPath(result.url));
+        const parent = context.parentURL?.startsWith('file:') ? fileURLToPath(context.parentURL) : undefined;
+        const provider = providerParents.has(parent) ? undefined : providers.get(file);
+        if (provider) {
+          const replacement = new URL(provider);
+          const original = new URL(result.url);
+          replacement.search = original.search; replacement.hash = original.hash;
+          current(fileURLToPath(replacement));
+          return { ...result, url: replacement.href };
+        }
+      }
       return result;
     },
     load(url, context, nextLoad) {
@@ -103,7 +128,7 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
         // and explicitly supply the verified descriptor's source to the loader.
         const result = nextLoad(url, { ...context, source });
         return { ...result, source };
-      });
+      }, { preCheck: context.format === 'addon' });
     },
   });
 
@@ -121,7 +146,7 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
       const expected = nativeFiles.get(canonical);
       if (!expected || createHash('sha256').update(readFileSync(fd)).digest('hex') !== expected) throw identityError();
       return Reflect.apply(dlopen, this, [module, nativeDescriptorAlias(fd, threadId, ++nativeLoadSerial), ...args]);
-    });
+    }, { preCheck: true });
   };
   return hooks;
 }

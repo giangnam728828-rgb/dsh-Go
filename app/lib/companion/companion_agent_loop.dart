@@ -95,7 +95,9 @@ bool _controlRetiresText(CompanionAgentToolCall call, CompanionAgentToolResult r
   }
   if (decoded is! Map || decoded['applied'] != true) return true;
   if (const ['remember', 'person', 'diary', 'impression'].contains(call.name)) {
-    return call.input['card'] != null;
+    // A blank card is a strict-mode placeholder for a new entry (#3661).
+    final card = call.input['card'];
+    return card != null && !(card is String && card.trim().isEmpty);
   }
   return !const ['ask_later', 'cancel', 'postpone'].contains(call.name);
 }
@@ -152,9 +154,10 @@ void _retireCompanionAgentExchanges(List<CompanionAgentExchange> exchanges) {
 /// One physical request. Its caller reserves and settles the real receipt;
 /// cancellation always drains the first StreamIterator cancellation future.
 class CompanionAgentModelRequest {
-  CompanionAgentModelRequest(this.id);
+  CompanionAgentModelRequest(this.id, {this.lightModel});
 
   final String id;
+  final String? lightModel;
 
   /// The Host input already encoded and measured for this request, if any.
   CompanionAgentInput? hostInput;
@@ -189,6 +192,7 @@ class CompanionAgentModelRequest {
     final iterator = stream = StreamIterator(
       streamCompanionAgentReply(
         client: client,
+        model: lightModel,
         apiKey: apiKey,
         system: system,
         messages: messages,
@@ -244,9 +248,13 @@ class CompanionAgentModelRequest {
         },
         onUsage: (usage) {
           // Late receipts still belong to this captured physical request.
-          onUsage(usage);
-          final view = CompanionUsage.fromReceipt(usage);
-          onUsageSettled?.call(view.telemetry, partial: !view.complete);
+          try {
+            onUsage(usage);
+          } finally {
+            // A local receipt write failure does not change the observed model usage.
+            final view = CompanionUsage.fromReceipt(usage);
+            onUsageSettled?.call(CompanionUsage.normalizedTelemetry(usage) ?? view.telemetry, partial: !view.complete);
+          }
         },
       ),
     );

@@ -24,7 +24,8 @@ import 'rpc_envelope.dart';
 /// crosses the isolate boundary; each branch constructs the existing DTOs.
 enum BackgroundListKind {
   sessions('session/list'),
-  models('session/modelCatalog'),
+  models('models/catalog'),
+  legacyModels('session/modelCatalog'),
   providers('llm/listProviders'),
   configurableProviders('llm/listConfigurableProviders'),
   providerSettings('settings/describe'),
@@ -452,7 +453,7 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
       }
       decoded = decodeBinaryResponse(data, boundary);
     } else {
-      decoded = asMap(tryDecodeJson(utf8.decode(data, allowMalformed: true)));
+      decoded = asMap(_parseUtf8Json(data));
     }
     _checkStructure(decoded, endpoint);
     final result = readRpcEnvelope(decoded, request.rpcId, endpoint);
@@ -478,6 +479,16 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
     http.close(force: true);
   }
   Isolate.exit(input.reply, outcome);
+}
+
+final _utf8Json = const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
+
+Object? _parseUtf8Json(Uint8List bytes) {
+  try {
+    return _utf8Json.convert(bytes);
+  } on FormatException {
+    return null;
+  }
 }
 
 void _checkStructure(Object? root, String endpoint) {
@@ -515,6 +526,7 @@ Object? _readListValue(BackgroundListKind kind, Object? value) {
       rows(items.length);
       return items.map(SessionSummary.fromJson).toList(growable: false);
     case BackgroundListKind.models:
+    case BackgroundListKind.legacyModels:
       final groups = asListOrEmpty(map['groups']);
       rows(groups.length);
       var count = 0;

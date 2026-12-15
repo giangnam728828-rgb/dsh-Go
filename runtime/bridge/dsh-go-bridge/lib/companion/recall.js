@@ -24,14 +24,19 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
   let activeBinding;
   let tail = Promise.resolve();
   const bindings = new Map();
+  const boundSessionIds = new Set();
   const operations = new Map();
   const prepared = new WeakMap();
   const permits = new WeakMap();
-  const adapterReady = Promise.resolve(adapter).then((value) => {
-    if (closed || value?.version !== 1 || !['capability', 'resolveTarget', 'isCurrent', 'isClean', 'markBound', 'stop']
-      .every((key) => typeof value[key] === 'function')) return;
-    engine = value;
-  }).catch(() => {});
+  const resolveAdapter = (source) => Promise.resolve()
+    .then(() => typeof source === 'function' ? source() : source)
+    .then((value) => {
+      if (closed || !['capability', 'resolveTarget', 'isCurrent', 'isClean', 'markBound', 'stop']
+        .every((key) => typeof value?.[key] === 'function')) return;
+      engine = value;
+    }).catch(() => {});
+  let adapterReady = typeof adapter === 'function' ? undefined : resolveAdapter(adapter);
+  const ensureAdapter = () => adapterReady ??= resolveAdapter(adapter);
 
   const queue = (work) => {
     const result = tail.then(work);
@@ -207,7 +212,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
     let marker;
     try { marker = markers.readSync(sessionId); }
     catch { retireNow(binding, 'tag-unavailable'); throw tagFailure(); }
-    const known = [...bindings.values()].some((binding) => binding.sessionId === sessionId);
+    const known = boundSessionIds.has(sessionId);
     const protectedSession = marker !== null || recallHistory || known;
     if (!protectedSession) return;
     if (operation === 'fork' || !binding || binding.agent !== agent) throw retired();
@@ -217,7 +222,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
   return {
     bridgeEpoch,
     async capability() {
-      await adapterReady;
+      await ensureAdapter();
       const binding = activeBinding;
       if (binding) await queue(() => refresh(binding));
       const support = route();
@@ -235,7 +240,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
         if (old) return replay(old);
         if (bindings.size >= maxBindings || operations.size >= maxOperations - 1 || epoch >= Number.MAX_SAFE_INTEGER - 1) throw capacity();
         return remember(input, fingerprint, async () => {
-          await adapterReady;
+          await ensureAdapter();
           if (!route().supported) throw unavailable();
           if (!await markers.available()) throw tagFailure();
           if (activeBinding) await refresh(activeBinding);
@@ -247,7 +252,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
           catch { throw unavailable(); }
           clean(actual);
           if (actual.agent.id !== input.sessionId || actual.agent.session?.id !== input.sessionId
-            || [...bindings.values()].some((binding) => binding.sessionId === input.sessionId)) {
+            || boundSessionIds.has(input.sessionId)) {
             throw recallError(409, 'session-not-clean', 'Use a new clean session for automatic recall');
           }
           const session = actual.agent.session;
@@ -278,7 +283,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
             consumerId: input.consumerId, status: 'ready', reason: null,
             agent: actual.agent, scope: actual.scope, session,
             expiresAt: null, turn: undefined, timer: undefined };
-          bindings.set(bindingId, binding); activeBinding = binding;
+          bindings.set(bindingId, binding); boundSessionIds.add(binding.sessionId); activeBinding = binding;
           return binding;
         });
       });
@@ -336,11 +341,28 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
           storeId: binding.storeId, memoryRevision: binding.memoryRevision, sessionId: binding.sessionId,
           turnId, stepId, expiresAt: binding.expiresAt });
         binding.prepared = stamp;
-        prepared.set(stamp, { binding, agent, scope, turnId, stepId, attempts: new Set() });
+        prepared.set(stamp, { binding, agent, scope, turnId, stepId, signal, attempts: new Set() });
         return { section: binding.turn.text === '' ? undefined : {
           name: RECALL_SECTION, text: binding.turn.text, interpolate: false,
         }, stamp };
       });
+    },
+    sectionForAssembly(context) {
+      // The pinned loop's WeakMap proves which exact assembly was prepared.
+      // Matching public fields alone must never expose memory to diagnostics.
+      const section = engine?.assemblySection?.(context);
+      if (section === undefined) return undefined;
+      const { agent, scope, signal } = context;
+      guardSession({ sessionId: agent?.id, agent, operation: 'assemble' });
+      const binding = bindingFor({ agent, scope });
+      const record = binding?.prepared && prepared.get(binding.prepared);
+      if (!binding || !record || record.agent !== agent || record.scope !== scope
+        || record.signal !== signal || signal?.aborted
+        || context.session !== undefined && context.session !== binding.session
+        || section.name !== RECALL_SECTION || section.text !== binding.turn?.text
+        || section.interpolate !== false || section.order !== 100) throw retired();
+      current(binding);
+      return { name: RECALL_SECTION, text: section.text, interpolate: false, order: 100 };
     },
     admit(input) {
       return queue(async () => {
@@ -375,8 +397,7 @@ export function createRecallCoordinator({ store, adapter, markers = createRecall
     allowsQueryContext(agent) {
       if (closed || !agent || agent.session?.id !== agent.id) return false;
       try {
-        return markers.readSync(agent.id) === null &&
-          ![...bindings.values()].some(binding => binding.sessionId === agent.id);
+        return markers.readSync(agent.id) === null && !boundSessionIds.has(agent.id);
       } catch { return false; }
     },
     retireAgent(agent, reason = 'agent-changed') {

@@ -4,6 +4,8 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'connection_state.dart';
+import 'session_control_stream.dart';
+import 'timeline_state.dart';
 
 /// The session's goal (`goal` projection of dsh-goal), when one is set.
 class SessionGoal {
@@ -43,10 +45,16 @@ class SessionGoal {
   final int? maxRounds;
 }
 
-/// Session-level state for the 对话详情 page, from DSH projections:
-/// `goal`, `plan` (plan mode) and `todos`.
+/// Session-level panels and continuation eligibility from DSH projections.
 class SessionPanels {
-  const SessionPanels({this.goal, this.planActive = false, this.planPending = false, this.todos});
+  const SessionPanels({
+    this.goal,
+    this.planActive = false,
+    this.planPending = false,
+    this.todos,
+    this.conversationContinuation,
+    this.timeline,
+  });
 
   static const empty = SessionPanels();
 
@@ -58,6 +66,8 @@ class SessionPanels {
       planActive: plan is Map && plan['active'] == true,
       planPending: plan is Map && plan['pending'] == true,
       todos: todos is List ? todos.map(TodoItem.fromJson).toList(growable: false) : null,
+      conversationContinuation: SessionProjections(-1, values).conversationContinuation,
+      timeline: TimelineView.fromJson(values['timeline']),
     );
   }
 
@@ -67,6 +77,12 @@ class SessionPanels {
 
   /// Null when the projection has no todo list (the chat log may still).
   final List<TodoItem>? todos;
+
+  /// Failed turn/end that the Host currently permits an empty prompt to retry.
+  final int? conversationContinuation;
+
+  /// DSH 0.3's Timeline view; null when the plugin is off or the host is older.
+  final TimelineView? timeline;
 }
 
 /// Live [SessionPanels]: seeded from `session/projections`, then kept current
@@ -83,7 +99,7 @@ class SessionPanelsController extends Notifier<SessionPanels> {
   int _seedTicket = 0;
   bool _hasControlCut = false;
 
-  static const _keys = {'goal', 'plan', 'todos'};
+  static const _keys = {'goal', 'plan', 'todos', 'conversationContinuation', 'timeline'};
 
   @override
   SessionPanels build() {
@@ -92,35 +108,49 @@ class SessionPanelsController extends Notifier<SessionPanels> {
     _keySeq.clear();
     _hasControlCut = false;
     if (conn == null) return SessionPanels.empty;
-    final sub = conn.client.watchSessionControl().listen(
-      (update) => _onControl(update, conn.client),
-      onError: (Object _) {},
-    );
-    ref.onDispose(() => unawaited(sub.cancel()));
-    unawaited(_seed(conn.client));
+    final hub = ref.watch(sessionControlHubProvider(conn.client));
+    final owner = ref;
+    final cancel = hub.subscribe(sessionId, (update) => _onControl(update, hub), onReset: () {
+      if (!owner.mounted) return;
+      _values = {..._values}..remove('conversationContinuation');
+      final resetScope = hub.resetScope;
+      // Reconciliation can run inside build. Retire the private action value
+      // now, then publish current values only if this cut still owns the reset.
+      scheduleMicrotask(() {
+        if (owner.mounted && identical(resetScope, hub.resetScope)) {
+          state = SessionPanels.fromProjections(_values);
+        }
+      });
+    });
+    ref.onDispose(cancel);
+    if (!hub.hasResidentBaseline(sessionId)) unawaited(_seed(hub));
     return SessionPanels.empty;
   }
 
-  Future<void> _seed(DshClient client) async {
+  Future<void> _seed(SessionControlHub hub) async {
     // Notifier.ref changes when dependencies rebuild; this read belongs to this build.
     final r = ref;
+    final client = hub.client;
     final ticket = ++_seedTicket;
     final readyGeneration = client.mux.lastReadyGenerationNumber;
     try {
-      final projections = await client.projections(sessionId);
+      final pending = hub.projections(sessionId);
+      final resetScope = hub.resetScope;
+      final projections = await pending;
       if (!r.mounted ||
           ticket != _seedTicket ||
           client.mux.lastReadyGenerationNumber != readyGeneration ||
           projections == null) {
         return;
       }
-      _merge(projections);
+      _merge(projections, acceptContinuation: identical(resetScope, hub.resetScope) &&
+        client.mux.state == DshConnectionState.connected);
     } catch (_) {
       // Quiet: the control stream fills it in.
     }
   }
 
-  void _onControl(SessionControlUpdate update, DshClient client) {
+  void _onControl(SessionControlUpdate update, SessionControlHub hub) {
     if (!ref.mounted) return;
     switch (update) {
       case SessionControlBaseline(:final projections):
@@ -128,15 +158,17 @@ class SessionPanelsController extends Notifier<SessionPanels> {
         _hasControlCut = true;
         final mine = projections[sessionId];
         if (mine != null) {
-          _replace(mine);
+          _replace(mine, acceptContinuation: hub.client.mux.state == DshConnectionState.connected);
         } else {
           // A baseline lists resident sessions. Keep a cold session's cache
           // while querying its current projections under the new cut.
           _keySeq.clear();
-          unawaited(_seed(client));
+          _clearContinuation();
+          unawaited(_seed(hub));
         }
       case SessionControlProjection(:final sessionId, :final key, :final value, :final seq)
           when sessionId == this.sessionId && _keys.contains(key):
+        if (key == 'conversationContinuation' && hub.client.mux.state != DshConnectionState.connected) return;
         if (seq <= (_keySeq[key] ?? -1)) return;
         _keySeq[key] = seq;
         _values = {..._values, key: value};
@@ -146,21 +178,29 @@ class SessionPanelsController extends Notifier<SessionPanels> {
     }
   }
 
-  void _replace(SessionProjections projections) {
+  void _clearContinuation() {
+    if (!_values.containsKey('conversationContinuation')) return;
+    _values = {..._values}..remove('conversationContinuation');
+    state = SessionPanels.fromProjections(_values);
+  }
+
+  void _replace(SessionProjections projections, {required bool acceptContinuation}) {
     for (final key in _keys) {
       _keySeq[key] = projections.asOfSeq;
     }
     _values = {
       for (final key in _keys)
-        if (projections.values.containsKey(key)) key: projections.values[key],
+        if (projections.values.containsKey(key) && (key != 'conversationContinuation' || acceptContinuation))
+          key: projections.values[key],
     };
     state = SessionPanels.fromProjections(_values);
   }
 
   /// A seed: only keys no newer frame has set yet.
-  void _merge(SessionProjections projections) {
+  void _merge(SessionProjections projections, {required bool acceptContinuation}) {
     final values = {..._values};
     for (final key in _keys) {
+      if (key == 'conversationContinuation' && !acceptContinuation) continue;
       final seen = _keySeq[key];
       if (seen != null && projections.asOfSeq <= seen) continue;
       _keySeq[key] = projections.asOfSeq;

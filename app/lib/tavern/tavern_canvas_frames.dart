@@ -10,7 +10,7 @@ const tavernCanvasFramesJs = r'''
     };
   }
   function frontApi(w,frame){
-    var api=w.TavernHelper={};
+    var api=w.TavernHelper={tavern_events:window.tavern_events};
     shared.forEach(function(k){
       var value=window[k];
       if(value===undefined||k==='$'||k==='jQuery')return;
@@ -30,10 +30,13 @@ const tavernCanvasFramesJs = r'''
     w.dsh=Object.create(dsh);w.dsh.scripts=Object.assign(Object.create(dsh.scripts),api);
     shareNames(w);
     if(window.dshJQueryFor)window.dshJQueryFor(w);
-    w.waitGlobalInitialized=api.waitGlobalInitialized=function(name){
-      return waitGlobalInitialized(name).then(function(value){return name==='Mvu'&&w.Mvu?w.Mvu:value;});
+    closeGlobalWaits(frame._dshGlobalScope);
+    var scope=frame._dshGlobalScope=globalWaitScope();
+    w.waitGlobalInitialized=api.waitGlobalInitialized=w.dsh.scripts.waitGlobalInitialized=function(name){
+      return waitForGlobal(name,scope).then(function(value){return name==='Mvu'&&w.Mvu?w.Mvu:value;});
     };
     frame._dshRelease=function(){
+      closeGlobalWaits(scope);
       for(var k in on)on[k]=on[k].filter(function(h){return h.owner!==frame;});
       frame._dshTheme=null;
     };
@@ -48,6 +51,7 @@ const tavernCanvasFramesJs = r'''
     var frame=w.frameElement;
     if(!frame||frame.ownerDocument!==document||!frame.hasAttribute('data-dsh-message'))return;
     var doc=w.document;
+    watchReadingInput(w);
     var message=owner(frame);
     if(message)sight.frontMedia(message,doc);
     if(runScripts&&!frame.hasAttribute('sandbox'))frontApi(w,frame);
@@ -94,22 +98,35 @@ const tavernCanvasFramesJs = r'''
   function frontTheme(frame){
     var style=frame._dshTheme;
     if(!style)return;
+    // WKWebView applies live zoom to the main document. An already mounted
+    // srcdoc has its own root; the parent's style observer reaches it here.
+    if(webKitTextZoom){
+      var prop='-webkit-text-size-adjust',root=document.documentElement.style,zoom=root.getPropertyValue(prop);
+      if(zoom&&root.getPropertyPriority(prop)==='important'&&style._dshTextZoom!==zoom){
+        style.ownerDocument.documentElement.style.setProperty(prop,zoom,'important');
+        style._dshTextZoom=zoom;
+      }
+    }
     var outer=getComputedStyle(frame),vars='';
     ['--dsh-text','--dsh-accent','--dsh-muted','--dsh-user','--dsh-quote','--dsh-emphasis','--dsh-scheme',
      '--SmartThemeBodyColor','--SmartThemeQuoteColor','--SmartThemeEmColor','--SmartThemeUnderlineColor',
      '--SmartThemeBorderColor','--mainFontSize'].forEach(function(k){vars+=k+':'+outer.getPropertyValue(k)+';';});
-    style.textContent=':root{'+vars+'--dsh-vh:'+(window.innerHeight/100)+'px}html,body{margin:0;padding:0}'+
+    var css=':root{'+vars+'--dsh-vh:'+(window.innerHeight/100)+'px}html,body{margin:0;padding:0}'+
       'body{display:flow-root;color:var(--dsh-text);font:'+outer.fontSize+'/'+outer.lineHeight+' '+outer.fontFamily+
       ';overflow-wrap:anywhere}img,video,svg{max-width:100%}button,input,select,textarea{color-scheme:var(--dsh-scheme)}'+
       (lowPower?'*,*::before,*::after{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}':'');
+    if(style.textContent!==css)style.textContent=css;
   }
   function syncFrontThemes(){chat.querySelectorAll('iframe[data-dsh-message]').forEach(frontTheme);}
   var themeWatcher;
   // Keep viewport-height lengths anchored to the outer viewport as the
   // frame itself grows. Quoted strings, URLs and comments are literal CSS.
   function frontVh(css){
-    return css.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\((?:\\.|[^)\\])*\)|(?<![\w.-])(-?(?:\d*\.\d+|\d+))[dls]?vh(?![\w-])/gi,
-      function(all,n){return n===undefined?all:'calc(var(--dsh-vh) * '+n+')';});
+    return css.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\((?:\\.|[^)\\])*\)|(-?(?:\d*\.\d+|\d+))[dls]?vh(?![\w-])/gi,
+      function(all,n,offset){
+        if(n===undefined||(offset>0&&/[\w.-]/.test(css[offset-1])))return all;
+        return 'calc(var(--dsh-vh) * '+n+')';
+      });
   }
   function frontDocument(html,enabled){
     var doc=new DOMParser().parseFromString(html,'text/html');
@@ -155,6 +172,7 @@ const tavernCanvasFramesJs = r'''
     if(!runScripts){mount();return Promise.resolve();}
     var scripted=fresh.filter(function(m){return m.querySelector('script');});
     if(!fronts.length&&!scripted.length)return Promise.resolve();
+    if(scripted.length)scripted.forEach(mark);
     if(loaded&&fronts.concat(scripted).some(function(m){return floorOf(m.dataset.node)<0;}))reload();
     function go(){
       mount();

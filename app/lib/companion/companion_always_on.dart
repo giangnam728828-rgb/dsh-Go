@@ -39,13 +39,21 @@ final companionAlwaysOnOwnerProvider = Provider<CompanionAlwaysOnOwner>((ref) {
   });
   ref.listen(petOverlayProvider, (previous, value) {
     // A paused Android window remains attached when the screen is off or locked.
-    if (ref.read(operatingSystemProvider) == 'android' && value.interactive == false) {
-      owner._hush();
-    } else if (previous?.showing == true && !value.showing && !owner._onPhone) {
+    if (ref.read(operatingSystemProvider) == 'android') {
+      owner.screen.setInteractive(value.interactive);
+      if (value.interactive == false) {
+        owner._hush();
+        return;
+      }
+    }
+    if (previous?.showing == true && !value.showing && !owner._onPhone) {
       // Her phone work hides her floating self; what she says meanwhile goes on.
       owner._hush();
     }
   });
+  if (ref.read(operatingSystemProvider) == 'android') {
+    owner.screen.setInteractive(ref.read(petOverlayProvider).interactive);
+  }
   ref.listen(companionNameProvider, (_, value) => owner._rename(value));
   ref.onDispose(owner.close);
   scheduleMicrotask(() {
@@ -101,6 +109,7 @@ class CompanionAlwaysOnOwner {
   String? _reply;
   String? _sentText;
   String? _sentWords;
+  bool _sentHardLine = false;
   bool? _sentRunning;
   int _sentSteps = 0;
   CompanionPhoneLines _phoneLines = CompanionPhoneLines();
@@ -275,17 +284,20 @@ class CompanionAlwaysOnOwner {
       actions: moves.actionLabels,
     );
     final activity = agent.sessionActivity;
-    final visible = parsed == null ? raw.trim() : activity ??
-        (parsed.words.isEmpty && !agent.replyRunning && _sentText != null
+    final words = parsed?.words ?? companionWithoutMarks(raw, streaming: agent.replyRunning);
+    final visible = parsed == null ? words : activity ??
+        (words.isEmpty && !agent.replyRunning && _sentText != null
             ? agent.error == null ? appL10n.stateAlertPublicDone : appL10n.stateAlertPublicFailed
-            : parsed.words);
-    final words = parsed?.words;
+            : words);
     final steps = agent.phoneSteps;
     _watchPhoneStops(_onPhone);
     if (reply == null || visible.isEmpty) return;
     // Her status can stay put while her words go on: those are still heard.
     final fresh = visible != _sentText || _sentRunning != agent.replyRunning || steps != _sentSteps;
-    if (!fresh && words == _sentWords) return;
+    final hardLine = steps > 0 &&
+        (parsed ?? parseCompanionReply(raw, streaming: agent.replyRunning)).endsHardLine;
+    if (!fresh && words == _sentWords && hardLine == _sentHardLine) return;
+    _sentHardLine = hardLine;
     _sentText = visible;
     _sentWords = words;
     _sentRunning = agent.replyRunning;
@@ -298,9 +310,10 @@ class CompanionAlwaysOnOwner {
     if (steps > 0) {
       // On the phone: her latest line in the bubble, and heard as she goes.
       final read = _phoneLines.read(
-        words ?? companionWithoutMarks(visible, streaming: agent.replyRunning),
+        words,
         steps: steps,
         running: agent.replyRunning,
+        endsHardLine: hardLine,
       );
       // No new words since her last step: her status (waiting for you to
       // confirm) holds the bubble instead.
@@ -309,7 +322,7 @@ class CompanionAlwaysOnOwner {
     }
     final speak = steps == 0 &&
         voiced &&
-        (parsed?.words ?? raw.trim()).isNotEmpty &&
+        words.isNotEmpty &&
         !agent.replyRunning &&
         _fromFloat &&
         resident.ownsCurrentRun &&
@@ -523,7 +536,9 @@ class CompanionAlwaysOnOwner {
     // A screen line never waits behind her reply; it only replaces another screen line.
     if (ambient && _voices.values.any((line) => !line.ambient)) return;
     // Counted in sentences: a long one split into parts is still one.
-    if (keepUp && _voices.values.map((line) => line.utterance).toSet().length > 1 || ambient && _voices.isNotEmpty) {
+    final replaceQueue = keepUp && companionSpokenContent.hasMatch(words) &&
+        _voices.values.map((line) => line.utterance).toSet().length > 1;
+    if (replaceQueue || ambient && _voices.isNotEmpty) {
       _hush();
     }
     // The phone's own synthesizer takes only so much at once, as in her room.

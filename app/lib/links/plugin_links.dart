@@ -1,5 +1,5 @@
 // A plugin's page in the official market: `https://go.chimneys.ai/p/<name>`
-// (docs/design/plugin-market.md §6). The page itself is the share host's;
+// (docs/design/plugin-seams.md). The page itself is the share host's;
 // its 「用 DSH Go 打开」 hands over `dshgo://go.dshtui.com/p/<name>`, the
 // same scheme as hosted conversation links, and both open the plugin's
 // detail sheet here.
@@ -15,7 +15,7 @@ import '../share_hosted/hosted_config.dart' show shareHostOrigin;
 import '../share_hosted/hosted_link.dart' show hostedOrigins;
 import '../state/plugins_state.dart';
 import '../ui/plugins/plugin_detail_sheet.dart' show showMarketPluginSheet;
-import 'app_links.dart';
+import 'link_router.dart';
 
 final _packageName = RegExp(r'^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$');
 
@@ -37,13 +37,13 @@ String? marketPluginLinkName(Uri uri) {
   return _packageName.hasMatch(name) && name.length <= 214 ? name : null;
 }
 
-/// [name]'s market entry: the official market's, else dshfind's. Null when
-/// neither lists it.
+/// [name]'s market entry: the official market's, else the active community
+/// source's. Null when neither lists it.
 Future<MarketEntry?> findMarketEntry(ProviderContainer container, String name) async {
   try {
     if ((await container.read(officialMarketProvider.future)).byName[name] case final entry?) return entry;
   } on MarketFetchException {
-    // dshfind may still list it.
+    // The community directory may still list it.
   } on MarketIndexException {
     // Same.
   }

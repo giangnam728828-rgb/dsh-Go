@@ -14,19 +14,19 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../ui/chat/media/generate_header.dart';
+import '../media/generate_header.dart';
 import 'engine_settings_state.dart';
 import 'media_catalog.dart';
 import 'plugins_state.dart';
 
-export '../ui/chat/media/generate_header.dart' show GenerateHeader, GenerateHeaderCode, GenerateKind, GenerateModelTag;
+export '../media/generate_header.dart' show GenerateHeader, GenerateHeaderCode, GenerateKind, GenerateModelTag;
 export 'media_catalog.dart';
 
 // ── The plugin ───────────────────────────────────────────────────────────────
 
 /// Package names the media plugin goes by: `@dsh-go/media` (the official
 /// market's), `@ccchimneyyy/dsh-media` (the personal scope it falls back to,
-/// docs/design/plugin-market.md D1), and `dsh-media` under any scope.
+/// docs/design/plugin-seams.md), and `dsh-media` under any scope.
 bool isMediaPluginName(String name) =>
     name == '@dsh-go/media' || name == '@ccchimneyyy/dsh-media' || name == 'dsh-media' || name.endsWith('/dsh-media');
 

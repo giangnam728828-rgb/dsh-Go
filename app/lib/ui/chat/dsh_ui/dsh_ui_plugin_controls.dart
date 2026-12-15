@@ -7,16 +7,19 @@ import 'package:flutter/services.dart';
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../common/expand_reveal.dart';
+import '../../common/fluid_bits.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
 import '../render/code_block.dart';
 import 'dsh_ui_blocks.dart';
+import 'dsh_ui_live_controls.dart';
 import 'dsh_ui_model.dart';
 import 'dsh_ui_plugin_choice.dart';
 import 'dsh_ui_plugin_controls_state.dart';
 import 'dsh_ui_plugin_row.dart';
 import 'dsh_ui_plugin_tones.dart';
 import 'dsh_ui_plugin_styles.dart';
+import 'dsh_ui_style.dart';
 import 'dsh_ui_widgets.dart';
 
 class PluginControlsScope extends InheritedNotifier<PluginDraftController> {
@@ -53,7 +56,9 @@ class DshUiControlButton extends StatelessWidget {
     this.semanticLabel,
     this.trailingIcon,
     this.leadingIcon,
+    this.leadingWidget,
     this.icon,
+    this.iconWidget,
     this.mirrorIcon = false,
     this.tone = DshUiButtonTone.neutral,
     this.fill,
@@ -70,9 +75,11 @@ class DshUiControlButton extends StatelessWidget {
 
   /// Drawn before the label text.
   final IconData? leadingIcon;
+  final Widget? leadingWidget;
 
   /// Drawn instead of the label text (the label stays the semantics).
   final IconData? icon;
+  final Widget? iconWidget;
 
   /// Mirror [icon] horizontally (a glyph that must point the other way in
   /// right-to-left text but does not mirror by itself).
@@ -134,27 +141,29 @@ class DshUiControlButton extends StatelessWidget {
               children: [
                 Opacity(
                   opacity: busy ? 0 : 1,
-                  child: icon != null
-                      ? Transform.flip(flipX: mirrorIcon, child: Icon(icon, size: 20))
-                      : leadingIcon != null
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(leadingIcon, size: small ? 16 : 18),
-                            const SizedBox(width: 6),
-                            Flexible(child: Text(label, textAlign: TextAlign.center)),
-                          ],
-                        )
-                      : trailingIcon == null
-                      ? Text(label, textAlign: TextAlign.center)
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(child: Text(label, textAlign: TextAlign.center)),
-                            const SizedBox(width: 8),
-                            Icon(trailingIcon, size: 20),
-                          ],
-                        ),
+                  child:
+                      iconWidget ??
+                      (icon != null
+                          ? Transform.flip(flipX: mirrorIcon, child: Icon(icon, size: 20))
+                          : leadingWidget != null || leadingIcon != null
+                          ? Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                leadingWidget ?? Icon(leadingIcon, size: small ? 16 : 18),
+                                const SizedBox(width: 6),
+                                Flexible(child: Text(label, textAlign: TextAlign.center)),
+                              ],
+                            )
+                          : trailingIcon == null
+                          ? Text(label, textAlign: TextAlign.center)
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(child: Text(label, textAlign: TextAlign.center)),
+                                const SizedBox(width: 8),
+                                Icon(trailingIcon, size: 20),
+                              ],
+                            )),
                 ),
                 if (busy)
                   SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2, color: foreground)),
@@ -257,7 +266,7 @@ class _DshUiInputViewState extends State<DshUiInputView> {
     final colors = theme.colorScheme;
     final controller = PluginControlsScope.maybeOf(context);
     final value = controller == null ? node.value : controller.value(node);
-    final enabled = controller?.enabled == true && !node.readOnly;
+    final enabled = controller?.editable(node) ?? false;
     void change(Object? next) => controller?.edit(node, next);
     final error = node.bind == null ? null : controller?.errors[node.bind];
     final label = node.required ? '${node.label} *' : node.label;
@@ -273,6 +282,14 @@ class _DshUiInputViewState extends State<DshUiInputView> {
             selection: TextSelection.collapsed(offset: shown.length),
           );
         }
+        final hasWallpaper = DshSurfaces.maybeOf(context)?.hasWallpaper ?? false;
+        final dark = theme.brightness == Brightness.dark;
+        final restingBorder = OutlineInputBorder(
+          borderRadius: AppShape.radiusMd,
+          borderSide: hasWallpaper
+              ? BorderSide(color: colors.onSurface.withValues(alpha: dark ? 0.14 : 0.12), width: 0.8)
+              : BorderSide(color: tones.line),
+        );
         final editor = TextField(
           key: ValueKey('input:${node.path}'),
           controller: _text,
@@ -296,7 +313,7 @@ class _DshUiInputViewState extends State<DshUiInputView> {
           cursorColor: colors.primary,
           decoration: InputDecoration(
             filled: true,
-            fillColor: colors.surface,
+            fillColor: hasWallpaper ? context.dshUiWell : colors.surface,
             hoverColor: Colors.transparent,
             focusColor: Colors.transparent,
             hintText: node.placeholder,
@@ -310,14 +327,12 @@ class _DshUiInputViewState extends State<DshUiInputView> {
             errorMaxLines: 3,
             contentPadding: const EdgeInsets.all(12),
             constraints: const BoxConstraints(minHeight: 48),
-            border: OutlineInputBorder(borderRadius: AppShape.radiusMd),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: AppShape.radiusMd,
-              borderSide: BorderSide(color: tones.line),
-            ),
+            border: hasWallpaper ? restingBorder : OutlineInputBorder(borderRadius: AppShape.radiusMd),
+            enabledBorder: restingBorder,
+            disabledBorder: hasWallpaper ? restingBorder : null,
             focusedBorder: OutlineInputBorder(
               borderRadius: AppShape.radiusMd,
-              borderSide: BorderSide(color: colors.primary, width: 2),
+              borderSide: BorderSide(color: colors.primary, width: hasWallpaper ? 1.5 : 2),
             ),
             errorBorder: OutlineInputBorder(
               borderRadius: AppShape.radiusMd,
@@ -367,7 +382,7 @@ class _DshUiInputViewState extends State<DshUiInputView> {
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Text(
-              formatDshUiNumber(current),
+              dshUiInputShown(node, formatDshUiNumber(current)),
               textAlign: TextAlign.center,
               style: AppType.tabular(theme.textTheme.bodyLarge!.copyWith(color: tones.ink)),
             ),
@@ -422,7 +437,7 @@ class _DshUiInputViewState extends State<DshUiInputView> {
           final values = value is List ? value : const [];
           final a = _number(values.isEmpty ? null : values[0], node.min).clamp(node.min, node.max);
           final b = _number(values.length < 2 ? null : values[1], node.max).clamp(a, node.max);
-          shown = '${formatDshUiNumber(a)} – ${formatDshUiNumber(b)}';
+          shown = dshUiInputShown(node, '${formatDshUiNumber(a)} – ${formatDshUiNumber(b)}');
           slider = RangeSlider(
             values: RangeValues(a, b),
             min: node.min,
@@ -431,21 +446,31 @@ class _DshUiInputViewState extends State<DshUiInputView> {
             // The range track already insets by the (thumb-sized) overlay.
             padding: EdgeInsets.symmetric(vertical: _sliderPadding.vertical / 2),
             labels: RangeLabels(formatDshUiNumber(a), formatDshUiNumber(b)),
-            semanticFormatterCallback: (v) => '${node.label}: ${formatDshUiNumber(v)}',
-            onChanged: enabled ? (v) => change([v.start, v.end]) : null,
+            semanticFormatterCallback: (v) => '${node.label}: ${dshUiInputShown(node, formatDshUiNumber(v))}',
+            onChanged: enabled
+                ? (v) {
+                    if (v.start != a || v.end != b) Feel.detent();
+                    change([v.start, v.end]);
+                  }
+                : null,
           );
         } else {
           final n = _number(value, node.min).clamp(node.min, node.max);
-          shown = formatDshUiNumber(n);
+          shown = dshUiInputShown(node, formatDshUiNumber(n));
           slider = Slider(
             value: n,
             min: node.min,
             max: node.max,
             divisions: divisions,
             padding: _sliderPadding,
-            label: formatDshUiNumber(n),
-            semanticFormatterCallback: (v) => '${node.label}: ${formatDshUiNumber(v)}',
-            onChanged: enabled ? change : null,
+            label: dshUiInputShown(node, formatDshUiNumber(n)),
+            semanticFormatterCallback: (v) => '${node.label}: ${dshUiInputShown(node, formatDshUiNumber(v))}',
+            onChanged: enabled
+                ? (v) {
+                    if (v != n) Feel.detent();
+                    change(v);
+                  }
+                : null,
           );
         }
         input = Column(
@@ -1021,8 +1046,13 @@ class _FieldLabel extends StatelessWidget {
   const _FieldLabel(this.text);
   final String text;
   @override
-  Widget build(BuildContext context) =>
-      Text(text, style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500));
+  Widget build(BuildContext context) => Text(
+    text,
+    // In a live chat card every field is titled alike, quietly.
+    style: DshUiLiveMarker.of(context)
+        ? Theme.of(context).textTheme.bodyMedium?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)
+        : Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+  );
 }
 
 class DshUiControlContainerView extends StatefulWidget {
@@ -1075,15 +1105,26 @@ class _DshUiControlContainerViewState extends State<DshUiControlContainerView> {
               const SizedBox(height: 8),
               _ControlError(error),
             ],
-            if (controller?.enabled == true) ...[
+            if (controller?.enabled == true && controller!.submits && DshUiLiveMarker.of(context)) ...[
+              const SizedBox(height: 20),
+              DshUiLiveSubmit(
+                key: ValueKey('submit:${node.path}'),
+                label: node.submitLabel ?? context.l10n.plugInputSubmit,
+                busy: controller.busy(node.path),
+                onPressed: () => controller.submit(node),
+              ),
+            ] else if (controller?.enabled == true && controller!.submits) ...[
               const SizedBox(height: 20),
               DshUiControlButton(
                 key: ValueKey('submit:${node.path}'),
                 label: node.submitLabel ?? context.l10n.plugInputSubmit,
                 tone: DshUiButtonTone.primary,
-                busy: controller!.busy(node.path),
+                busy: controller.busy(node.path),
                 onPressed: () => controller.submit(node),
               ),
+            ] else if (controller?.submitNote case final note?) ...[
+              const SizedBox(height: 12),
+              DshUiNote(note),
             ],
           ],
         );
@@ -1535,6 +1576,7 @@ class _PluginCodeBlockState extends State<_PluginCodeBlock> {
         builder: (context, box) {
           final inset = dshUiPluginAdaptivePadding(context, requested: 12, availableWidth: box.maxWidth).left;
           final label = copied ? context.l10n.commonCopied : context.l10n.commonCopy;
+          final drawCheck = copied && AppMotion.fluid(context);
           // Narrow: the copy target keeps its glyph and drops the word.
           final compact = box.maxWidth < dshUiPluginContentMinWidth(context) + 48;
           return ConstrainedBox(
@@ -1554,8 +1596,10 @@ class _PluginCodeBlockState extends State<_PluginCodeBlock> {
                   key: ValueKey('plugin-code-copy:${widget.path}'),
                   label: label,
                   semanticLabel: label,
-                  icon: compact ? (copied ? AppIcons.done : AppIcons.copy) : null,
-                  leadingIcon: compact ? null : (copied ? AppIcons.done : AppIcons.copy),
+                  icon: compact && !drawCheck ? (copied ? AppIcons.done : AppIcons.copy) : null,
+                  iconWidget: compact && drawCheck ? const DrawnCheck(size: 20) : null,
+                  leadingIcon: !compact && !drawCheck ? (copied ? AppIcons.done : AppIcons.copy) : null,
+                  leadingWidget: !compact && drawCheck ? const DrawnCheck(size: 16) : null,
                   tone: DshUiButtonTone.quiet,
                   small: true,
                   fill: tones.well,

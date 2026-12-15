@@ -22,7 +22,9 @@ import '../../plugins/native/native_taps.dart' show openConfirmedLink;
 import '../../theme/theme.dart';
 import '../artifact_preview.dart';
 import '../dsh_ui/dsh_ui.dart';
+import '../dsh_ui/dsh_ui_app_block.dart';
 import 'code_block.dart';
+import 'html_block.dart';
 import 'markdown_blocks.dart';
 import 'markdown_image.dart';
 import 'markdown_math.dart';
@@ -155,12 +157,16 @@ class MarkdownBody extends StatefulWidget {
   }) {
     final colors = theme.colorScheme;
     final dsh = theme.extension<DshColors>()!;
+    final dark = theme.brightness == Brightness.dark;
+    final surfaces = theme.extension<DshSurfaces>();
+    final wallpaperGuarded = surfaces?.wallpaperGuarded ?? false;
+    final wallpaperInlineCode = wallpaperGuarded && reply?.inlineCodeBg == null && reply?.inlineCodeFg == null;
     // 表格底色三档只在两个填充上不同;隔行比表头再淡一档,能看出条带又不
     // 抢文字。
     final tableFills = tableTintFills(
       tint,
-      headerColor: dsh.codeWellHeader,
-      stripeColor: colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.06 : 0.05),
+      headerColor: wallpaperGuarded ? colors.onSurface.withValues(alpha: dark ? 0.10 : 0.08) : dsh.codeWellHeader,
+      stripeColor: colors.onSurface.withValues(alpha: dark ? 0.06 : 0.05),
     );
     final shrink = secondary ? 0.9 : 1.0;
     final headingColor =
@@ -197,8 +203,12 @@ class MarkdownBody extends StatefulWidget {
         fontFamilyFallback: AppType.monoFallback,
         fontSizeFactor: 0.875,
         color: reply?.inlineCodeFg ?? dsh.codeWellFg,
-        backgroundColor: reply?.inlineCodeBg ?? dsh.codeWellBg,
-        borderColor: dsh.codeWellBorder,
+        backgroundColor: wallpaperInlineCode
+            ? (dark ? Colors.white.withValues(alpha: 0.07) : colors.onSurface.withValues(alpha: 0.065))
+            : (reply?.inlineCodeBg ?? dsh.codeWellBg),
+        borderColor: wallpaperInlineCode
+            ? (dark ? Colors.white.withValues(alpha: 0.10) : colors.onSurface.withValues(alpha: 0.10))
+            : dsh.codeWellBorder,
         borderWidth: 0.5,
         borderRadius: const Radius.circular(AppShape.xs),
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -457,6 +467,10 @@ class MarkdownBody extends StatefulWidget {
   };
 
   static final _hostLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+  static final _whitespace = RegExp(r'\s');
+  static final _whitespaceRun = RegExp(r'\s+');
+  static final _hostTerminator = RegExp('[/?#]');
+  static final _alphaEnding = RegExp(r'^[a-z]{2,}$');
 
   /// `example.com`, `www.example.com/docs`, `github.io` — a link target that
   /// names a website without `https://` — as the https URL; null for
@@ -467,16 +481,16 @@ class MarkdownBody extends StatefulWidget {
     if (target.startsWith('<') && target.endsWith('>')) {
       target = target.substring(1, target.length - 1).trim();
     }
-    if (target.isEmpty || target.contains(RegExp(r'\s'))) return null;
+    if (target.isEmpty || target.contains(_whitespace)) return null;
     final uri = Uri.tryParse(target);
     if (uri == null || uri.hasScheme || uri.hasAuthority) return null;
     // The host as written: Uri drops a leading `./`, which makes it a path.
-    final end = target.indexOf(RegExp('[/?#]'));
+    final end = target.indexOf(_hostTerminator);
     final host = (end < 0 ? target : target.substring(0, end)).toLowerCase();
     final labels = host.split('.');
     if (labels.length < 2 || !labels.every(_hostLabel.hasMatch)) return null;
     final ending = labels.last;
-    if (!RegExp(r'^[a-z]{2,}$').hasMatch(ending) || _fileEndings.contains(ending)) return null;
+    if (!_alphaEnding.hasMatch(ending) || _fileEndings.contains(ending)) return null;
     final site = ending.length == 2 || _siteEndings.contains(ending) || labels.first == 'www';
     return site ? Uri.tryParse('https://$target') : null;
   }
@@ -510,7 +524,7 @@ class MarkdownBody extends StatefulWidget {
 
   static Widget _buildCode(BuildContext context, String name, String code, bool closed) {
     final info = name.trim();
-    final language = info.isEmpty ? null : info.split(RegExp(r'\s+')).first;
+    final language = info.isEmpty ? null : info.split(_whitespaceRun).first;
     // A visual reply (dsh-ui): drawn as native cards. The cursor sentinel inside an open fence means it is still
     // streaming; open without it means the reply was cut short.
     if (language == 'dsh-ui') {
@@ -519,6 +533,18 @@ class MarkdownBody extends StatefulWidget {
         streaming: !closed && (code.contains(_cursorSentinel) || _RevealStreaming.of(context)),
         closed: closed,
       );
+    }
+    // A mini app (dsh-app): HTML run in a sandboxed WebView card.
+    if (language == 'dsh-app') {
+      return DshUiAppBlock(
+        source: code.replaceAll(_cursorSentinel, ''),
+        streaming: !closed && (code.contains(_cursorSentinel) || _RevealStreaming.of(context)),
+        closed: closed,
+      );
+    }
+    // A web page (html): the page once written, or its code ([HtmlFenceBlock]).
+    if ((language?.toLowerCase() == 'html' || language?.toLowerCase() == 'htm') && htmlPreviewSupported) {
+      return HtmlFenceBlock(code: code.replaceAll(_cursorSentinel, ''), closed: closed);
     }
     // A display formula still streaming in ([normalizeMath]): its source,
     // muted, until the closing `$$` arrives and it can be drawn whole.
@@ -690,7 +716,10 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       _source = _prepare();
     }
     _blocked = _blocked || _wantsBlocks();
-    if (oldWidget.reveal != widget.reveal) _built.clear();
+    if (oldWidget.reveal != widget.reveal) {
+      _built.clear();
+      _blocks.clear();
+    }
   }
 
   /// [data] as one GptMarkdown; [live] when it is still being written.
@@ -732,6 +761,7 @@ class _MarkdownBodyState extends State<MarkdownBody> {
   _MarkdownBlocks _blocksFor(TextStyle body) {
     if (_builtStyle != body) {
       _built.clear();
+      _blocks.clear();
       _builtStyle = body;
     }
     final blocks = _split.update(_source);

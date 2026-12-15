@@ -91,12 +91,23 @@ void main() {
       ),
     );
     expect(find.byType(Texture), findsNothing);
+    // Before the video texture is ready, the static poster veil backs the band.
+    expect(find.descendant(of: find.byType(BackdropVeil), matching: find.byType(CustomPaint)), findsOneWidget);
     await showing(tester);
     await tester.pump();
     // The page's layer, and the band's.
     expect(find.byType(Texture), findsNWidgets(2));
     expect(tester.widget<Texture>(find.byType(Texture).first).textureId, 9);
     expect(find.byType(ImageFiltered), findsNWidgets(2), reason: 'blurred as the bake is');
+    // The band's ShaderMask is sized to the cropped masked band (solid + feather + 2px cushion),
+    // strictly smaller than the full viewport while keeping the anti-hairline cushion.
+    final veilSize = tester.getSize(find.byType(BackdropVeil));
+    final maskSize = tester.getSize(find.descendant(of: find.byType(BackdropVeil), matching: find.byType(ShaderMask)));
+    expect(maskSize.width, veilSize.width);
+    expect(maskSize.height, 80 + 14 + 2);
+    expect(maskSize.height, lessThan(veilSize.height));
+    // Once live video is playing at full fade, the static poster veil is omitted so it cannot bleed through the feather.
+    expect(find.descendant(of: find.byType(BackdropVeil), matching: find.byType(CustomPaint)), findsNothing);
   });
 
   testWidgets('showing returned from open shows immediately, and early showing events are replayed', (tester) async {

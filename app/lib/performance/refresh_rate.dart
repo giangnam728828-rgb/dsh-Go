@@ -2,29 +2,42 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:clock/clock.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'performance_policy.dart';
 
+/// Marks a low-priority ambient animation (breathing cursor/dot, slow idle sprite)
+/// so [RefreshRateService] ignores frames driven exclusively by passive tickers.
+class PassiveMotionHandle {
+  bool _active = false;
+
+  void setActive(bool active) {
+    if (_active == active) return;
+    _active = active;
+    RefreshRateService.instance._adjustPassiveTickers(active ? 1 : -1);
+  }
+
+  void dispose() => setActive(false);
+}
+
 /// Tells the platform when the app wants the screen's fastest refresh rate.
 ///
-/// [RefreshRateMode.auto]: while Flutter is producing frames (animations, scrolling,
-/// streaming output) the window asks for the fastest mode at its resolution; after
-/// [idleAfter] without a frame it drops the preference and the system decides again.
+/// [RefreshRateMode.auto]: while Flutter is producing frames at animation cadence
+/// (scrolling, springs, streaming output) the window asks for the fastest mode at its
+/// resolution; after [idleAfter] without motion frames it drops the preference and the
+/// system decides again. Blinking cursors (500 ms) and slow idle sprites (20 fps / 50 ms)
+/// do not start or hold up 120 Hz.
 /// [RefreshRateMode.max] keeps it pinned; [RefreshRateMode.system] never declares one.
 ///
 /// Some ROMs (HyperOS, OriginOS, ColorOS) cap third-party apps at 60 Hz unless the app
 /// asks, and once it does they show the per-app refresh-rate switch as an in-app setting
 /// — so the app has to offer the choice itself, including handing the decision back.
 ///
-/// HarmonyOS has no such switch, but its Flutter engine votes its own rate: 120 under a
-/// finger, 60 from 3 s after, and only scrolls and routes vote in between, so springs, sheets
-/// and streaming output run at what that leaves. There active asks the engine for 120, which
-/// is a real cost rather than a preference, so it follows motion and not any frame: several
-/// frames in a row at animation cadence. A blinking cursor, two frames a second, doesn't
-/// start it or hold it up. The price is about [motionFrames] frames at the old rate at the
-/// start of a motion that no finger began.
+/// HarmonyOS has no such switch, and its native side times out without periodic renewal
+/// ([renewEvery]), so motion frames renew there while Android only sends edges.
 class RefreshRateService {
   RefreshRateService._();
 
@@ -38,15 +51,16 @@ class RefreshRateService {
   @visibleForTesting
   static String operatingSystem = Platform.operatingSystem;
 
-  /// How long after the last frame the preference is released.
+  /// How long after the last motion frame the preference is released.
   static const idleAfter = Duration(milliseconds: 700);
 
-  /// HarmonyOS: frames this close together are animating. 20 fps, so a panel the system
-  /// has lowered to 30 Hz still counts, and a cursor's half-second blink never does.
-  static const motionGap = Duration(milliseconds: 50);
+  /// Frames this close together are animating: ~22 fps (45 ms), so a 24 Hz/30 Hz
+  /// LTPO panel (~41.7 ms / ~33.3 ms + jitter) still counts, while a 20 fps (50 ms)
+  /// idle sprite and a half-second cursor blink never pin 120 Hz.
+  static const motionGap = Duration(milliseconds: 45);
 
-  /// HarmonyOS: this many such gaps in a row are motion.
-  static const motionFrames = 3;
+  /// This many consecutive gaps at [motionGap] or faster count as motion.
+  static const motionFrames = 2;
 
   /// HarmonyOS: how often motion says so again. The native side stops by itself without it,
   /// so a UI thread that stops answering can't leave 120 running.
@@ -66,8 +80,15 @@ class RefreshRateService {
   Duration _lastFrame = Duration.zero;
   Duration _renewedAt = Duration.zero;
   int _motionRun = 0;
+  int _passiveTickers = 0;
+  bool _passiveFrame = false;
+  bool _pointerMoved = false;
+  int? _activeTickersOverride;
 
   RefreshRateMode get mode => _mode;
+
+  @visibleForTesting
+  int get passiveTickerCount => _passiveTickers;
 
   /// Registers the frame listener and sends the initial mode. Safe to call twice.
   void start() {
@@ -75,13 +96,37 @@ class RefreshRateService {
     _started = true;
     // Widget tests have no platform side and must not leave timers behind; the mode is
     // still sent so a test can assert the channel traffic.
-    if (!_testing) WidgetsBinding.instance.addPersistentFrameCallback(_onFrame);
+    if (!_testing) {
+      WidgetsBinding.instance.addPersistentFrameCallback(_onFrame);
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointerEvent);
+    }
     _sendMode();
+  }
+
+  void _onPointerEvent(PointerEvent event) {
+    if (event is PointerDownEvent ||
+        event is PointerMoveEvent ||
+        event is PointerUpEvent ||
+        event is PointerScrollEvent ||
+        event is PointerPanZoomUpdateEvent) {
+      _pointerMoved = true;
+    }
+  }
+
+  void _adjustPassiveTickers(int delta) {
+    _passiveTickers = (_passiveTickers + delta).clamp(0, 1 << 20);
+  }
+
+  /// Marks the upcoming frame as triggered by a passive source (e.g. a 30 fps
+  /// animated wallpaper) so it alone does not raise 120 Hz.
+  void markPassiveFrame() {
+    _passiveFrame = true;
   }
 
   static bool get _testing => Platform.environment.containsKey('FLUTTER_TEST');
 
-  static bool get _motionOnly => operatingSystem == 'ohos';
+  /// HarmonyOS native voting requires periodic renewals while motion continues.
+  static bool get _renews => operatingSystem == 'ohos';
 
   /// iOS paces frames itself (ProMotion); nothing to ask for.
   static bool get _systemDecides => operatingSystem == 'ios';
@@ -92,25 +137,30 @@ class RefreshRateService {
     _mode = mode;
     _idle?.cancel();
     _idle = null;
-    if (mode != RefreshRateMode.auto) _active = false;
+    if (mode != RefreshRateMode.auto) {
+      _active = false;
+      _motionRun = 0;
+    }
     _sendMode();
   }
 
   void _onFrame(Duration timeStamp) {
+    final passiveFrame = _passiveFrame;
+    final pointerMoved = _pointerMoved;
+    _passiveFrame = false;
+    _pointerMoved = false;
     if (_mode != RefreshRateMode.auto) return;
-    if (_motionOnly) return _onMotionFrame(timeStamp);
-    _hold(timeStamp);
-    if (_active) return;
-    _active = true;
-    _sendActive(true);
-  }
-
-  void _onMotionFrame(Duration timeStamp) {
+    final activeTickers = _activeTickersOverride ?? SchedulerBinding.instance.transientCallbackCount;
+    // Ignore frames driven solely by ambient breathers or 30 fps wallpapers so they
+    // never start or hold 120 Hz, without resetting _motionRun between touch samples.
+    if (!pointerMoved && activeTickers <= _passiveTickers && (_passiveTickers > 0 || passiveFrame)) {
+      return;
+    }
     _motionRun = timeStamp - _lastFrame <= motionGap ? _motionRun + 1 : 0;
     _lastFrame = timeStamp;
     if (_motionRun < motionFrames) return;
     _hold(timeStamp);
-    if (_active && timeStamp - _renewedAt < renewEvery) return;
+    if (_active && (!_renews || timeStamp - _renewedAt < renewEvery)) return;
     _active = true;
     _renewedAt = timeStamp;
     _sendActive(true);
@@ -155,7 +205,15 @@ class RefreshRateService {
 
   /// Test seam: a frame, since tests don't register the listener.
   @visibleForTesting
-  void frameForTest(Duration timeStamp) => _onFrame(timeStamp);
+  void frameForTest(Duration timeStamp, {int? activeTickers, bool pointerMoved = false}) {
+    _activeTickersOverride = activeTickers;
+    if (pointerMoved) _pointerMoved = true;
+    try {
+      _onFrame(timeStamp);
+    } finally {
+      _activeTickersOverride = null;
+    }
+  }
 
   /// Test seam: forget the listener, the timer and the current mode.
   @visibleForTesting
@@ -168,5 +226,9 @@ class RefreshRateService {
     _lastFrame = Duration.zero;
     _renewedAt = Duration.zero;
     _motionRun = 0;
+    _passiveTickers = 0;
+    _passiveFrame = false;
+    _pointerMoved = false;
+    _activeTickersOverride = null;
   }
 }

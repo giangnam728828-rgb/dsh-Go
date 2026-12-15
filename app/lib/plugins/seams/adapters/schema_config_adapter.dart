@@ -9,13 +9,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../l10n/l10n.dart';
+import '../../../state/engine_settings/namespace_copy.dart';
+import '../../../state/engine_settings/schema_sections.dart' show namespaceTitle, schemaSections;
 import '../../../state/engine_settings_state.dart';
 import '../../../state/plugins_state.dart';
 import '../../../ui/common/list_page_row.dart';
-import '../../../ui/engine_settings/engine_settings_page.dart' show namespaceTitle, openSettingsPage;
-import '../../../ui/engine_settings/namespace_copy.dart';
-import '../../../ui/engine_settings/schema_form.dart';
+import '../../../ui/engine_settings/engine_settings_page.dart' show openSettingsPage;
+import '../../../ui/engine_settings/schema_form.dart' show schemaFormGroups;
 import '../../../ui/theme/app_icons.dart';
+import '../../native/native_state.dart' show nativeLocaleProvider;
 import '../seat_models.dart';
 import '../seat_planner.dart';
 import '../seat_state.dart';
@@ -66,8 +68,9 @@ class SchemaConfigSeat extends ConsumerWidget {
     final bundle = ref.watch(
       installedPluginsProvider.select((s) => s.value?.where((b) => b.name == occupant.package).firstOrNull),
     );
+    final locale = ref.watch(nativeLocaleProvider);
     String rowTitle(String ns) =>
-        bundle?.rows.where((r) => r.rowId == ns).firstOrNull?.meta?.title?.resolve() ?? namespaceTitle(ns);
+        bundle?.rows.where((r) => r.rowId == ns).firstOrNull?.meta?.title?.resolve(locale) ?? namespaceTitle(ns);
     final single = namespaces.length == 1;
     final l10n = context.l10n;
 
@@ -82,7 +85,7 @@ class SchemaConfigSeat extends ConsumerWidget {
               title: single ? l10n.commonSettings : rowTitle(ns),
               chevron: true,
               onTap: () => unawaited(
-                openSettingsPage(context, ns, title: single ? (bundle?.title() ?? occupant.label) : rowTitle(ns)),
+                openSettingsPage(context, ns, title: single ? (bundle?.title(locale) ?? occupant.label) : rowTitle(ns)),
               ),
             ),
         ],

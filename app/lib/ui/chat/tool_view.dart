@@ -104,6 +104,11 @@ enum ToolCardPlacement {
 /// 工具行要把它显示成中性的"需要授权",而不是红色错误。
 const _sandboxUnavailableMarker = 'no sandbox backend is usable';
 
+// DSH 0.3 keeps what grep / glob found when ripgrep could not read part of the
+// tree, and ends the result with this note; the presentation meta does not
+// carry the flag, so the text is the only signal.
+const _partialSearchMarker = '(Incomplete result: ripgrep reported an error for part of this search';
+
 /// 一次工具调用的展示视图:动词、摘要、命令、diff、read 窗口……
 ///
 /// 全部从 [ToolChatItem] 现算,但 diff(LCS)不便宜,所以惰性 + 由工具行的
@@ -127,14 +132,15 @@ class ToolView {
   bool matches(ToolChatItem other) => _locale == AppLocale.current && sameInput(item, other);
 
   static bool sameInput(ToolChatItem item, ToolChatItem other) =>
-      other.callId == item.callId &&
-      other.name == item.name &&
-      other.status == item.status &&
-      other.arguments == item.arguments &&
-      identical(other.resultParts, item.resultParts) &&
-      identical(other.meta, item.meta) &&
-      other.failure == item.failure &&
-      other.pendingApproval?.eventId == item.pendingApproval?.eventId;
+      identical(item, other) ||
+      (other.callId == item.callId &&
+          other.name == item.name &&
+          other.status == item.status &&
+          other.arguments == item.arguments &&
+          identical(other.resultParts, item.resultParts) &&
+          identical(other.meta, item.meta) &&
+          other.failure == item.failure &&
+          other.pendingApproval?.eventId == item.pendingApproval?.eventId);
 
   static Map<String, Object?>? _decode(String raw) {
     // An object's JSON ends in `}`. Arguments still streaming mostly don't:
@@ -148,26 +154,39 @@ class ToolView {
     }
   }
 
+  static final _argPatterns = <String, RegExp>{};
+  static final _escape = RegExp(r'\\(u[0-9a-fA-F]{4}|.)');
+  static final _whitespace = RegExp(r'\s+');
+  static final _httpScheme = RegExp(r'^https?://');
+  static final _numberedLine = RegExp(r'^(\d+): ?(.*)$');
+  static const _maxSummaryInput = 512;
+
   /// 读一个字符串参数;JSON 还没流完时从半截原文里尽量抠出来。
   String? arg(String key) {
     final value = args?[key];
     if (value is String) return value;
     if (args != null) return null;
-    final match = RegExp('"${RegExp.escape(key)}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)').firstMatch(item.arguments);
+    final pos = item.arguments.indexOf('"$key"');
+    if (pos < 0) return null;
+    final pattern = _argPatterns[key] ??= RegExp('"${RegExp.escape(key)}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)');
+    final match = pattern.matchAsPrefix(item.arguments, pos) ?? pattern.allMatches(item.arguments, pos).firstOrNull;
     if (match == null) return null;
     return _unescape(match.group(1)!);
   }
 
-  static String _unescape(String s) => s.replaceAllMapped(RegExp(r'\\(u[0-9a-fA-F]{4}|.)'), (m) {
-    final e = m.group(1)!;
-    return switch (e[0]) {
-      'n' => '\n',
-      't' => '\t',
-      'r' => '',
-      'u' when e.length == 5 => String.fromCharCode(int.parse(e.substring(1), radix: 16)),
-      _ => e,
-    };
-  });
+  static String _unescape(String s) {
+    if (!s.contains(r'\')) return s;
+    return s.replaceAllMapped(_escape, (m) {
+      final e = m.group(1)!;
+      return switch (e[0]) {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '',
+        'u' when e.length == 5 => String.fromCharCode(int.parse(e.substring(1), radix: 16)),
+        _ => e,
+      };
+    });
+  }
 
   bool get isTerminal => const {'bash', 'pwsh', 'job_output'}.contains(name);
 
@@ -181,6 +200,22 @@ class ToolView {
       item.status == ToolStatus.failed &&
       ((item.resultText.contains(_sandboxUnavailableMarker)) ||
           (item.failure?.reason?.contains(_sandboxUnavailableMarker) ?? false));
+
+  /// grep / glob 成功了,但有些地方读不了,结果不全(见 [_partialSearchMarker])。
+  late final bool searchIncomplete =
+      (name == 'grep' || name == 'glob') &&
+      item.status == ToolStatus.succeeded &&
+      item.resultText.contains(_partialSearchMarker);
+
+  /// The result as shown: an incomplete search without the engine's English
+  /// note for the model (the row says it in the person's words), keeping
+  /// ripgrep's own lines about what it could not read.
+  String get shownResultText {
+    if (!searchIncomplete) return item.resultText;
+    final at = item.resultText.indexOf(_partialSearchMarker);
+    final end = item.resultText.indexOf(')', at);
+    return (item.resultText.substring(0, at) + (end < 0 ? '' : item.resultText.substring(end + 1))).trimRight();
+  }
 
   /// 工具行的动词("运行"、"读取"……)。
   String get verb {
@@ -240,7 +275,19 @@ class ToolView {
   };
 
   String _summary() {
-    String oneLine(String s) => s.trim().replaceAll(RegExp(r'\s+'), ' ');
+    String oneLine(String s) {
+      final trimmed = s.trimLeft();
+      if (trimmed.isEmpty) return '';
+      var end = trimmed.length;
+      if (end > _maxSummaryInput) {
+        end = _maxSummaryInput;
+        if ((trimmed.codeUnitAt(end - 1) & 0xFC00) == 0xD800) end--;
+      }
+      final truncated = end < trimmed.length;
+      final prefix = truncated ? trimmed.substring(0, end) : trimmed;
+      final normalized = prefix.trimRight().replaceAll(_whitespace, ' ');
+      return truncated ? '$normalized…' : normalized;
+    }
     switch (name) {
       case 'bash' || 'pwsh':
         return oneLine(arg('command') ?? arg('description') ?? '');
@@ -260,7 +307,7 @@ class ToolView {
       case 'glob':
         return arg('pattern') ?? '';
       case 'web_fetch':
-        return (arg('url') ?? '').replaceFirst(RegExp(r'^https?://'), '');
+        return (arg('url') ?? '').replaceFirst(_httpScheme, '');
       case 'web_search':
         return arg('query') ?? '';
       case 'todo_write':
@@ -480,11 +527,10 @@ class ToolView {
         return (code: lines.join('\n'), firstLine: first, language: language);
       }
     }
-    final numbered = RegExp(r'^(\d+): ?(.*)$');
     final lines = <String>[];
     int? first;
     for (final raw in item.resultText.split('\n')) {
-      final m = numbered.firstMatch(raw);
+      final m = _numberedLine.firstMatch(raw);
       if (m == null) {
         if (first != null) break;
         continue;

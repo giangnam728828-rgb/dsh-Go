@@ -17,6 +17,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../l10n/l10n.dart';
 import 'connection_state.dart';
 import 'plugins_state.dart';
+import 'session_control_stream.dart';
 import 'sessions_state.dart';
 
 /// Every session of the active host by id, subagent children included.
@@ -220,7 +221,7 @@ class HeaderAgents {
   /// Set in a subagent conversation: the breadcrumb back.
   final SubagentParent? parent;
 
-  /// Direct children and how many of them run.
+  /// Agents shown by the capsule and how many of them run (excluding the Lead).
   final int children;
   final int running;
 
@@ -241,44 +242,54 @@ class HeaderAgents {
       other.children == children &&
       other.running == running &&
       other.leadId == leadId &&
-      other.team?.teammates.length == team?.teammates.length &&
       (other.team == null) == (team == null);
 
   @override
-  int get hashCode => Object.hash(
-    parent?.address,
-    parent?.label,
-    parent?.parentTitle,
-    children,
-    running,
-    leadId,
-    team?.teammates.length,
-    team == null,
-  );
+  int get hashCode =>
+      Object.hash(parent?.address, parent?.label, parent?.parentTitle, children, running, leadId, team == null);
 }
 
 final headerAgentsProvider = Provider.autoDispose.family<HeaderAgents, String>((ref, sessionId) {
   final sessions = ref.watch(hostSessionsProvider);
   if (sessions.isEmpty) return const HeaderAgents();
   final parent = ref.watch(subagentParentProvider(sessionId));
-  final children = ref.watch(subagentLineageProvider(sessionId));
   // Teammates are the Lead's direct children: a teammate's panel is the
   // Lead's.
   final leadId = parent?.address.parentSessionId ?? sessionId;
-  final team = sessions[leadId]?.projections.agentTeam;
-  return HeaderAgents(
-    parent: parent,
-    children: children.length,
-    running: children.where((c) => c.running).length,
-    team: team,
-    leadId: team == null ? null : leadId,
-  );
+  // DSH 0.3 carries the projection on every root; switched off it is no team.
+  final hint = sessions[leadId]?.projections.agentTeam;
+  if (hint != null && hint.enabled != false) {
+    // Counting teammates needs neither a live team subscription nor the whole lineage.
+    final team = _withRoster(ref, leadId, hint);
+    final mates = team.teammates;
+    return HeaderAgents(
+      parent: parent,
+      children: mates.length,
+      running: mates.where((m) => sessions[m.id]?.running == true).length,
+      team: team,
+      leadId: leadId,
+    );
+  }
+  final children = ref.watch(subagentLineageProvider(sessionId));
+  return HeaderAgents(parent: parent, children: children.length, running: children.where((c) => c.running).length);
 });
 
 // -----------------------------------------------------------------------------
 // Agent team
 
-/// The Agent Teams bundle (Team service, tools and the official panel).
+/// Switches team mode for one root conversation (DSH 0.3, where the team is
+/// built in): its teammates keep running and its tasks stay when switched off.
+/// False when this connection cannot switch it (an older Host, or a relay
+/// that does not pass it on); throws what the Host refused with.
+Future<bool> setTeamMode(DshClient client, String leadId, {required bool enabled}) async {
+  final result = await client.setAgentTeamEnabled(leadId, enabled);
+  if (result case RpcError(:final error)) throw error;
+  return result != null;
+}
+
+/// The Agent Teams bundle of DSH 0.2 (Team service, tools and the official
+/// panel). DSH 0.3 has no such bundle: every root carries the projection, with
+/// [TeamSnapshot.enabled] saying whether the conversation uses it.
 const agentTeamBundle = '@deepseek-ai/dsh-experimental-agent-team-profile';
 
 /// The bundle row on the active host; null while unknown or not offered.
@@ -302,6 +313,7 @@ class TeamController extends Notifier<AsyncValue<TeamSnapshot?>> {
 
   int _seedTicket = 0;
   bool _hasControlCut = false;
+  bool? _lastBundleEnabled;
 
   @override
   AsyncValue<TeamSnapshot?> build() {
@@ -310,25 +322,28 @@ class TeamController extends Notifier<AsyncValue<TeamSnapshot?>> {
     final conn = ref.watch(activeConnectionProvider).value;
     // Re-read after the bundle switches (late enabling registers the
     // projection on the open Lead).
-    ref.watch(agentTeamBundleProvider.select((b) => b.value?.enabled ?? false));
+    final bundleEnabled = ref.watch(agentTeamBundleProvider.select((b) => b.value?.enabled ?? false));
+    final bundleChanged = _lastBundleEnabled != null && _lastBundleEnabled != bundleEnabled;
+    _lastBundleEnabled = bundleEnabled;
     if (conn == null) return const AsyncData(null);
     final hint = ref.read(hostSessionsProvider)[leadId]?.projections.agentTeam;
-    final sub = conn.client.watchSessionControl().listen(
-      (update) => _onControl(update, conn.client),
-      onError: (Object _) {},
-    );
-    ref.onDispose(() => unawaited(sub.cancel()));
-    unawaited(_seed(conn.client, retainOnError: hint != null));
+    final hub = ref.watch(sessionControlHubProvider(conn.client));
+    final cancel = hub.subscribe(leadId, (update) => _onControl(update, hub));
+    ref.onDispose(cancel);
+    if (bundleChanged || !hub.hasResidentProjection(leadId, 'agentTeam')) {
+      unawaited(_seed(hub, retainOnError: hint != null, fresh: bundleChanged));
+    }
     return hint == null ? const AsyncLoading() : AsyncData(hint);
   }
 
-  Future<void> _seed(DshClient client, {required bool retainOnError}) async {
+  Future<void> _seed(SessionControlHub hub, {required bool retainOnError, bool fresh = false}) async {
     // Notifier.ref changes when dependencies rebuild; this read belongs to this build.
     final r = ref;
+    final client = hub.client;
     final ticket = ++_seedTicket;
     final readyGeneration = client.mux.lastReadyGenerationNumber;
     try {
-      final projections = await client.projections(leadId);
+      final projections = await hub.projections(leadId, fresh: fresh);
       if (!r.mounted || ticket != _seedTicket || client.mux.lastReadyGenerationNumber != readyGeneration) {
         return;
       }
@@ -343,7 +358,7 @@ class TeamController extends Notifier<AsyncValue<TeamSnapshot?>> {
     }
   }
 
-  void _onControl(SessionControlUpdate update, DshClient client) {
+  void _onControl(SessionControlUpdate update, SessionControlHub hub) {
     if (!ref.mounted) return;
     switch (update) {
       case SessionControlBaseline(:final projections):
@@ -357,7 +372,9 @@ class TeamController extends Notifier<AsyncValue<TeamSnapshot?>> {
           // Cold sessions are absent from the resident baseline. Their
           // current query can replace the cache, but a failed query cannot.
           _seq = -1;
-          unawaited(_seed(client, retainOnError: state.hasValue));
+          if (!hub.hasResidentProjection(leadId, 'agentTeam')) {
+            unawaited(_seed(hub, retainOnError: state.hasValue));
+          }
         }
       case SessionControlProjection(:final sessionId, :final key, :final value, :final seq)
           when sessionId == leadId && key == 'agentTeam':
@@ -372,13 +389,39 @@ class TeamController extends Notifier<AsyncValue<TeamSnapshot?>> {
   /// Re-reads the projection (pull to refresh, after enabling the bundle).
   Future<void> refresh() async {
     final client = ref.read(activeConnectionProvider).value?.client;
-    if (client != null) await _seed(client, retainOnError: state.hasValue);
+    if (client != null) {
+      await _seed(ref.read(sessionControlHubProvider(client)), retainOnError: state.hasValue, fresh: true);
+    }
   }
 }
 
 final teamProvider = NotifierProvider.autoDispose.family<TeamController, AsyncValue<TeamSnapshot?>, String>(
   TeamController.new,
 );
+
+// Keep live board updates separate from the session list. A catalog change must
+// not restart the control stream, and an older explicit roster owns its phases.
+TeamSnapshot _withRoster(Ref ref, String leadId, TeamSnapshot board) {
+  if (board.enabled != true || board.members.isNotEmpty) return board;
+  final members = ref.watch(_catalogMembersProvider(leadId));
+  return TeamSnapshot(enabled: board.enabled, members: members, tasks: board.tasks, failure: board.failure);
+}
+
+final _catalogMembersProvider = Provider.autoDispose.family<List<TeamMember>, String>((ref, leadId) {
+  final lead = ref.watch(hostSessionsProvider.select((sessions) => sessions[leadId]?.projections));
+  final seen = {leadId};
+  return [
+    TeamMember(id: leadId, name: 'lead', lead: true, phase: 'active'),
+    for (final entry in lead?.subagentCatalog ?? const <SubagentCatalogEntry>[])
+      if (entry.mode == SubagentMode.continuable && seen.add(entry.id))
+        TeamMember(id: entry.id, name: entry.name ?? entry.label ?? entry.id, lead: false, phase: 'active'),
+  ];
+});
+
+final teamPanelProvider = Provider.autoDispose.family<AsyncValue<TeamSnapshot?>, String>((ref, leadId) {
+  final board = ref.watch(teamProvider(leadId));
+  return board.whenData((team) => team == null ? null : _withRoster(ref, leadId, team));
+});
 
 /// A roster row with its live activity.
 class TeamMemberView {
@@ -464,21 +507,20 @@ class TeamMessagesSnapshot {
 /// conversation between members). Re-read when activity changes.
 final teamMessagesProvider = FutureProvider.autoDispose.family<TeamMessagesSnapshot, String>((ref, leadId) async {
   final conn = ref.watch(activeConnectionProvider).value;
-  final team = ref.watch(teamProvider(leadId)).value;
+  // Task edits alone should not reopen every inbox.
+  final members = ref.watch(teamPanelProvider(leadId).select((panel) => panel.value?.members));
+  if (conn == null || members == null) return const TeamMessagesSnapshot();
   // A new turn anywhere in the team may have carried a message.
   ref.watch(
     hostSessionsProvider.select(
-      (s) =>
-          [for (final m in team?.members ?? const <TeamMember>[]) '${m.id}:${s[m.id]?.running}:${s[m.id]?.updatedAt}']
-              .join('|'),
+      (s) => [for (final m in members) '${m.id}:${s[m.id]?.running}:${s[m.id]?.updatedAt}'].join('|'),
     ),
   );
-  if (conn == null || team == null) return const TeamMessagesSnapshot();
   final client = conn.client;
   final out = <TeamMessage>[];
   final unreadable = <String>{};
   await Future.wait([
-    for (final m in team.members)
+    for (final m in members)
       () async {
         if (!m.lead) {
           client.routeSubagent(SubagentAddress(parentSessionId: leadId, childSessionId: m.id));
@@ -496,10 +538,7 @@ final teamMessagesProvider = FutureProvider.autoDispose.family<TeamMessagesSnaps
       }(),
   ]);
   out.sort((a, b) => b.time.compareTo(a.time));
-  return TeamMessagesSnapshot(
-    messages: List.unmodifiable(out),
-    unreadableMembers: Set.unmodifiable(unreadable),
-  );
+  return TeamMessagesSnapshot(messages: List.unmodifiable(out), unreadableMembers: Set.unmodifiable(unreadable));
 });
 
 // -----------------------------------------------------------------------------

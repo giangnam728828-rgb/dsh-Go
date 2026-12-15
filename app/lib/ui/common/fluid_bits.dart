@@ -8,7 +8,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import '../../feel/feel.dart';
 import '../theme/motion.dart';
+import 'edge_fade.dart';
 
 /// Long press with a body: held, the thing sinks a little; when the press lands it
 /// springs up past its size, as the menu opens. The standard tier only has the press.
@@ -80,7 +82,7 @@ class _HoldLiftState extends State<HoldLift> with SingleTickerProviderStateMixin
   void _fire() {
     // A quick kick on top of the sink: it passes its size even from not very deep.
     _settle(velocity: -6);
-    widget.onLongPress?.call();
+    if (widget.onLongPress case final press?) Feel.unlessFelt(press, Haptic.press);
   }
 
   @override
@@ -89,7 +91,7 @@ class _HoldLiftState extends State<HoldLift> with SingleTickerProviderStateMixin
     // The tiers differ by a remount, only ever seen from 设置 → 性能, so that the
     // standard tier's tree is exactly the plain GestureDetector.
     if (onLongPress == null || !AppMotion.fluid(context)) {
-      return GestureDetector(behavior: widget.behavior, onLongPress: onLongPress, child: widget.child);
+      return GestureDetector(behavior: widget.behavior, onLongPress: feelPress(onLongPress), child: widget.child);
     }
     return GestureDetector(
       behavior: widget.behavior,
@@ -279,15 +281,16 @@ class _RollingCountState extends State<RollingCount> with SingleTickerProviderSt
       animation: _curved,
       builder: (context, _) {
         final t = _curved.value;
-        return ClipRect(
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < length; i++)
-                if (oldChars[i] == newChars[i])
-                  if (newChars[i] != ' ') text(newChars[i]) else const SizedBox.shrink()
-                else
-                  Stack(
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < length; i++)
+              if (oldChars[i] == newChars[i])
+                if (newChars[i] != ' ') text(newChars[i]) else const SizedBox.shrink()
+              else
+                // Faded out past the line rather than cut at it.
+                RollFade(
+                  child: Stack(
                     alignment: Alignment.center,
                     children: [
                       if (oldChars[i] != ' ')
@@ -296,8 +299,8 @@ class _RollingCountState extends State<RollingCount> with SingleTickerProviderSt
                         Transform.translate(offset: Offset(0, sign * distance * (1 - t)), child: text(newChars[i])),
                     ],
                   ),
-            ],
-          ),
+                ),
+          ],
         );
       },
     );
@@ -372,4 +375,69 @@ class _ArcPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_ArcPainter old) => old.color != color || old.turn != turn;
+}
+
+/// Gives [child] a brief spring pop (`1.0 → 1.14 → 1.0`) when [active] turns
+/// from `false` to `true` on the fluid tier.
+///
+/// On the standard tier and under reduced motion, no animation ticks and the
+/// widget tree stays identical so subtree state is never lost.
+class BounceToggleIcon extends StatefulWidget {
+  const BounceToggleIcon({super.key, required this.active, required this.child});
+
+  final bool active;
+  final Widget child;
+
+  @override
+  State<BounceToggleIcon> createState() => _BounceToggleIconState();
+}
+
+class _BounceToggleIconState extends State<BounceToggleIcon> with SingleTickerProviderStateMixin {
+  static const _duration = Duration(milliseconds: 260);
+  static final _scale = TweenSequence<double>([
+    TweenSequenceItem(
+      tween: Tween<double>(begin: 1.0, end: 1.14).chain(CurveTween(curve: Curves.easeOutCubic)),
+      weight: 30,
+    ),
+    TweenSequenceItem(
+      tween: Tween<double>(begin: 1.14, end: 1.0).chain(CurveTween(curve: AppMotion.popCurve)),
+      weight: 70,
+    ),
+  ]);
+
+  late final AnimationController _bounce = AnimationController(vsync: this, duration: _duration);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!AppMotion.fluid(context) && (_bounce.isAnimating || _bounce.value != 0)) {
+      _bounce.value = 0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(BounceToggleIcon old) {
+    super.didUpdateWidget(old);
+    if (!old.active && widget.active && AppMotion.fluid(context)) {
+      unawaited(_bounce.forward(from: 0));
+    } else if (old.active && !widget.active && (_bounce.isAnimating || _bounce.value != 0)) {
+      _bounce.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _bounce.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    AppMotion.fluid(context);
+    return AnimatedBuilder(
+      animation: _bounce,
+      child: widget.child,
+      builder: (context, child) => Transform.scale(scale: _scale.evaluate(_bounce), child: child),
+    );
+  }
 }

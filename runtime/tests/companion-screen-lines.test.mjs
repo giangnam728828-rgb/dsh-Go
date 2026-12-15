@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readdir, rename, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { createCompanionRoutes } from '../bridge/dsh-go-bridge/lib/companion/routes.js';
 import { createCompanionScreenLines } from '../bridge/dsh-go-bridge/lib/companion/screen-lines.js';
@@ -19,6 +22,20 @@ const line = (id, text = '我们一起看到 star 涨了。', at = saidAtUtc) =>
 });
 const screenEvents = session => session.snapshotEvents().filter(event =>
   event.type === 'assistant/message' && event.data.message.id.startsWith('screen:'));
+
+// Cold-read validation uses the real 0.3 SessionData owner and Session constructor.
+function restoredSession(f, reader, read) {
+  const log = f.engine.session.checkSessionLog(reader.header.id, structuredClone(reader.header),
+    read.events, reader.inheritedEventCount, read.eventState);
+  return f.engine.session.Session.fromData(new f.engine.dataTypes.ArraySessionData(log, f.ctx.sessionData), { mode: 'restore' });
+}
+
+function nativeClaim(agent) {
+  const state = agent.session.readonlyView().getState('inbox');
+  assert(state, 'the actual owner inbox state is registered');
+  assert.equal(state.meta.error, false);
+  return [...state.value.claim.pending, ...state.value.claim.interrupted];
+}
 
 async function fixture(t, overrides = {}) {
   const f = await createFixture({ withRecall: false, ...overrides });
@@ -44,7 +61,7 @@ async function rpcFixture(t, overrides = {}) {
   const api = f.ctx.isolate('sessionController');
   await api.plugin((await f.engine.load('dsh-api-gateway')).default).await();
   const { SessionController } = await f.engine.load('dsh-api-session-controller');
-  const controller = new SessionController(api, { nativeOpen: false });
+  const controller = new SessionController(api, {});
   const prompts = [];
   controller.commands = { async prompt(request, source) {
     prompts.push({ request, source }); return { accepted: true };
@@ -115,6 +132,26 @@ test('Gateway writes a full-companion line without dispatching a user prompt', o
   assert.equal(screenEvents(f.agent.session).length, 1);
 });
 
+test('Relay reports a permanently rejected screen original before the following valid line', options, async t => {
+  const f = await rpcFixture(t);
+  const invoke = (original, peer = f.owner) => f.api.typertGateway.invokeRpc(
+    'session/prompt', { args: { request: { kind: 'companion-screen-line', ...original } } },
+    new AbortController().signal, peer,
+  );
+  const earlier = { ...line(f.agent.id), id: 'screen::earlier-line' };
+  const current = line(f.agent.id, '第二盏灯亮了。');
+  const rejected = await invoke(earlier);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'companion/invalid-request');
+  assert.equal(rejected.error.details.status, 400);
+  const denied = await invoke(current, f.guest);
+  assert.equal(denied.error.code, 'remote-access/denied');
+  assert.equal(screenEvents(f.agent.session).length, 0);
+  assert.equal((await invoke(current)).ok, true);
+  assert.deepEqual(screenEvents(f.agent.session).map(event => event.data.message.id), [current.id]);
+  assert.deepEqual(f.prompts, []);
+});
+
 test('first-bound phone lines keep their unbound id and precede the real user prompt', options, async t => {
   const f = await rpcFixture(t);
   const item = { ...line(f.agent.id, '刚才一起看到的结尾真意外。'),
@@ -130,8 +167,7 @@ test('first-bound phone lines keep their unbound id and precede the real user pr
   const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
   try {
     const read = await reader.read();
-    const restored = f.engine.session.Session.fromRestore(f.agent.id, read.events, reader.header,
-      reader.inheritedEventCount, read.eventState);
+    const restored = restoredSession(f, reader, read);
     assert.equal(screenEvents(restored)[0].data.message.id, item.id);
   } finally { await reader.close(); }
   await f.send(f.agent, '我也没想到会是那个结局。');
@@ -219,7 +255,9 @@ test('forking a phone-owned Session does not inherit its phone ownership', optio
   f.promptContext.bindPhone(f.agent, { sessionId: f.agent.id, ...phone });
   assert.equal((await f.screen.append(line(f.agent.id))).status, 'appended');
   assert.equal(await f.ctx.sessions.flush(f.agent.session), true);
-  const fork = f.ctx.sessions.fork(f.agent.session, undefined, 'PHONE_OWNERSHIP_FORK');
+  const forkData = await f.agent.session.readonlyView().fork('PHONE_OWNERSHIP_FORK', { at: f.agent.session.seq - 1 });
+  t.after(() => forkData.close());
+  const fork = f.engine.session.Session.fromData(forkData, { mode: 'create' });
   assert.equal(fork.header.isSeeded, true);
   assert.equal(fork.inheritedEventCount, f.agent.session.seq);
   const inherited = fork.snapshotEvents().find(event => event.type === 'plugin:dsh-go/companion-phone-ownership');
@@ -316,9 +354,10 @@ test('ordinary queue and steer prompts retain user identity, content and time zo
     assert.deepEqual(f.prompts.at(-1), { request, source: { kind: 'user', rpcId: request.requestId,
       clientTimeZone: 'Asia/Shanghai', principal: f.guest.principal } });
   }
-  await assert.rejects(f.call({ sessionId: f.agent.id, requestId: 'empty', mode: 'queue', content: [] }),
-    error => error.code === 'gateway/bad-request');
-  assert.equal(f.prompts.length, 2);
+  assert.deepEqual(await f.call({ sessionId: f.agent.id, requestId: 'empty', mode: 'queue', content: [] }),
+    { accepted: true });
+  assert.equal(f.prompts.at(-1).source.kind, 'retry', '0.3 empty continuation remains an ordinary retry');
+  assert.equal(f.prompts.length, 3);
   assert.equal(screenEvents(f.agent.session).length, 0);
 });
 
@@ -397,8 +436,7 @@ test('screen line is ordinary durable assistant history without a new model call
   const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
   try {
     const read = await reader.read();
-    const restored = f.engine.session.Session.fromRestore(f.agent.id, read.events, reader.header,
-      reader.inheritedEventCount, read.eventState);
+    const restored = restoredSession(f, reader, read);
     assert.equal(screenEvents(restored).length, 1, 'real JSONL reader accepts and restores the line');
     assert(restored.deriveMessages().some(message => message.id === item.id));
   } finally { await reader.close(); }
@@ -409,8 +447,7 @@ test('screen line is ordinary durable assistant history without a new model call
   const afterTurn = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
   try {
     const read = await afterTurn.read();
-    assert.equal(screenEvents(f.engine.session.Session.fromRestore(f.agent.id, read.events, afterTurn.header,
-      afterTurn.inheritedEventCount, read.eventState)).length, 1, 'first normal system prompt also survives cold read');
+    assert.equal(screenEvents(restoredSession(f, afterTurn, read)).length, 1, 'first normal system prompt also survives cold read');
   } finally { await afterTurn.close(); }
   await f.disposeAgent();
   const resumed = await f.ctx.agents.resume({ resumeSessionId: f.agent.id, agentOptions: f.route,
@@ -466,8 +503,7 @@ test('screen detail survives JSONL and cold replay without changing the spoken w
   const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
   try {
     const read = await reader.read();
-    const restored = f.engine.session.Session.fromRestore(f.agent.id, read.events, reader.header,
-      reader.inheritedEventCount, read.eventState);
+    const restored = restoredSession(f, reader, read);
     assert.equal(screenEvents(restored)[0].data.saw, item.saw);
     assert.deepEqual(restored.deriveMessages().find(message => message.id === item.id).content,
       [{ type: 'text', text: item.text }]);
@@ -507,11 +543,39 @@ test('an invisible legacy screen line leaves its stable id free for visible word
   const reader = await f.ctx.sessionPersistence.open(f.agent.id, 'read');
   try {
     const read = await reader.read();
-    const restored = f.engine.session.Session.fromRestore(f.agent.id, read.events, reader.header,
-      reader.inheritedEventCount, read.eventState);
+    const restored = restoredSession(f, reader, read);
     assert.deepEqual(screenEvents(restored).map(event => event.data.message.content[0].text),
       ['鲸🐋进港', '👩‍🚀', '❤️', '文字\u2060仍在']);
   } finally { await reader.close(); }
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.requests.length, 0);
+});
+
+test('legacy expression marks leave the screen id available after a Host restart', options, async t => {
+  const f = await rpcFixture(t);
+  const earlier = line(f.agent.id, '先前那句。');
+  assert.equal((await f.screen.append(earlier)).status, 'appended');
+  const pairs = [
+    ['[动作:点头]', '那盏灯亮了。'],
+    ['\u200b【表情：微笑】 [AcTiOn:wave]\ufe0f', '👩‍🚀'],
+    ['[动[emotion:calm] 作:点头]', '【动作:挥手】门开了。'],
+    ['[动\u0000作:点头]', '[未完的标签'],
+    ['[action:' + 'a'.repeat(40) + ']', '[action:' + 'a'.repeat(41) + ']'],
+  ].map(([marks, words]) => ({ item: line(f.agent.id, marks), words }));
+  for (const { item } of pairs) {
+    assert.deepEqual(await f.call({ kind: 'companion-screen-line', ...item }), { accepted: true });
+    assert.equal((await f.screen.append(item)).status, 'skipped');
+  }
+  assert.deepEqual(screenEvents(f.agent.session).map(event => event.data.message.id), [earlier.id]);
+  await f.disposeAgent();
+  const { agent } = await f.ctx.agents.resume({ resumeSessionId: f.agent.id, agentOptions: f.route,
+    setup: async agentCtx => { await f.ctx.agentPresets.mount(agentCtx, 'dsh-go-companion-full'); } });
+  for (const { item, words } of pairs) {
+    assert.equal((await f.screen.append({ ...item, text: words })).status, 'appended');
+    assert.equal((await f.screen.append({ ...item, text: '另一句。' })).status, 'duplicate');
+  }
+  assert.deepEqual(screenEvents(agent.session).map(event => event.data.message.content[0].text),
+    [earlier.text, ...pairs.map(pair => pair.words)]);
   assert.deepEqual(f.prompts, []);
   assert.equal(f.requests.length, 0);
 });
@@ -609,43 +673,39 @@ test('the immediately queued human reply sees the screen line before its own mod
   finally { await reader.close(); }
 });
 
-test('a failed input restore keeps the real user claim through cold recovery', options, async t => {
-  const f = await fixture(t), reached = Promise.withResolvers(), release = Promise.withResolvers();
-  t.after(release.resolve);
-  const prompt = f.ctx.systemPrompt, assemble = prompt.assemble;
-  const append = f.agent.session.append;
-  let failRestore = false;
-  // Controlled faults at the real preparation and persistence boundaries.
-  // Inbox projection, driver containment and JSONL recovery remain the engine's.
-  prompt.assemble = async () => {
-    reached.resolve(); await release.promise; throw Error('controlled screen test preparation failure');
-  };
-  f.agent.session.append = function(type, data, ...rest) {
-    if (failRestore && type === 'agent/inbox/spliced' && data.inserted.length > 0) {
-      throw Error('controlled screen test input restore failure');
-    }
-    return append.call(this, type, data, ...rest);
-  };
-  t.after(() => { prompt.assemble = assemble; f.agent.session.append = append; });
-  const input = f.input('这条真实输入必须留待恢复');
-  f.agent.followup(input);
-  await reached.promise;
-  assert.equal((await f.screen.append(line(f.agent.id))).status, 'queued');
-  failRestore = true; release.resolve(); await f.agent.whenIdle();
-  assert.deepEqual(f.agent.inbox.claimed.map(message => message.id), [input.id]);
-  assert.equal(screenEvents(f.agent.session).length, 0, 'screen terminal must not settle the held user claim');
-  assert.equal(f.requests.length, 0);
-  prompt.assemble = assemble; f.agent.session.append = append;
-  await f.ctx.sessions.flush(f.agent.session);
-  await f.disposeAgent();
-  const resumed = await f.ctx.agents.resume({ resumeSessionId: f.agent.id, agentOptions: f.route,
+test('a failed input restore keeps the real user claim through a fresh-process cold resume', options, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'screen-input-recovery-'));
+  let f;
+  t.after(async () => {
+    try { await f?.dispose(); }
+    finally { await rm(home, { recursive: true, force: true }); }
+  });
+  const child = await promisify(execFile)(process.execPath, ['--max-old-space-size=128',
+    fileURLToPath(new URL('./fixtures/companion-screen-interrupted.mjs', import.meta.url)), home], {
+    env: process.env, timeout: 10000, maxBuffer: 1024 * 1024,
+  });
+  const before = JSON.parse(child.stdout.trim());
+  assert.deepEqual(before.claimed, [before.inputId]);
+  assert.equal(before.screenEvents, 0); assert.equal(before.requests, 0);
+  f = await createFixture({ home, keepHome: true, withRecall: false });
+  await f.ctx.plugin(await f.engine.load('dsh-session-persistence-jsonl'), {
+    root: join(home, 'sessions'), compression: 'none', listConcurrency: 1,
+  }).await();
+  const { agent } = await f.ctx.agents.resume({ resumeSessionId: before.sessionId, agentOptions: f.route,
     setup: async agentCtx => { await f.ctx.agentPresets.mount(agentCtx, 'dsh-go-companion-full'); } });
-  assert.deepEqual(resumed.agent.inbox.nextTurn.map(message => message.id), [input.id]);
-  resumed.agent.wakeDriver(); await resumed.agent.whenIdle();
+  assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [before.inputId]);
+  assert.deepEqual(nativeClaim(agent), [], 'the core owner settles the successfully returned claim');
+  const screen = createCompanionScreenLines({ ctx: f.ctx });
+  t.after(() => screen.dispose());
+  const recovered = line(agent.id, '恢复后追加的台词');
+  assert.equal((await screen.append(recovered)).status, 'appended', 'a normal queued input does not block screen history');
+  assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [before.inputId]);
+  agent.wakeDriver(); await agent.whenIdle();
   assert.equal(f.requests.length, 1);
-  assert.equal(resumed.agent.session.snapshotEvents().filter(event =>
-    event.type === 'user/message' && event.data.id === input.id).length, 1);
-  assert.deepEqual(resumed.agent.inbox.claimed, []);
+  assert.equal(agent.session.snapshotEvents().filter(event =>
+    event.type === 'user/message' && event.data.id === before.inputId).length, 1);
+  assert.deepEqual(nativeClaim(agent), []);
+  assert(JSON.stringify(f.requests[0].body.messages).includes(recovered.text));
 });
 
 test('HTTP screen route uses owner admission and validates target before append', options, async t => {
@@ -675,3 +735,134 @@ test('HTTP screen route uses owner admission and validates target before append'
   assert.equal((await response.json()).status, 'appended');
   assert.equal(screenEvents(f.agent.session).length, 1);
 });
+
+
+test('a restored legacy direction accepts only its first visible words and keeps both journal entries', options, async t => {
+  const f = await fixture(t);
+  const marker = line(f.agent.id, '【动作:点头】'), seen = line(f.agent.id, '🚏');
+  // The old phone wrote this before the bridge learned to reject bare directions.
+  assert.equal((await f.agent.dshGoAppendScreenLine(marker)).status, 'appended');
+  assert.equal((await f.screen.append(seen)).status, 'appended');
+  await f.disposeAgent();
+  const { agent } = await f.ctx.agents.resume({ resumeSessionId: marker.sessionId, agentOptions: f.route,
+    setup: async ac => { await f.ctx.agentPresets.mount(ac, 'dsh-go-companion-full'); } });
+  const words = '栈桥的灯变蓝了。', changed = '后来另外收到的字。';
+  const corrected = { ...marker, text: words };
+  assert.equal((await f.screen.append({ ...seen, text: changed })).status, 'duplicate');
+  const results = await Promise.all([f.screen.append(corrected), f.screen.append({ ...marker, text: changed })]);
+  assert.deepEqual(results.map(result => result.status).sort(), ['appended', 'duplicate']);
+  assert.equal((await f.screen.append(corrected)).status, 'duplicate');
+  const matching = screenEvents(agent.session).filter(event => event.data.message.id === marker.id);
+  assert.deepEqual(matching.map(event => event.data.message.content[0].text), [marker.text, words]);
+  await f.send(agent, '刚才说了什么？');
+  const sent = JSON.stringify(f.requests.at(-1).body.messages);
+  assert(sent.includes(words));
+  assert(!sent.includes(marker.text));
+  assert(!sent.includes(changed));
+});
+
+test('a queued legacy correction cannot restore a direction removed while it waited', options, async t => {
+  const f = await fixture(t), marker = line(f.agent.id, '[表情:开心]');
+  assert.equal((await f.agent.dshGoAppendScreenLine(marker)).status, 'appended');
+  await f.disposeAgent();
+  const { agent } = await f.ctx.agents.resume({ resumeSessionId: marker.sessionId, agentOptions: f.route,
+    setup: async ac => { await f.ctx.agentPresets.mount(ac, 'dsh-go-companion-full'); } });
+  const old = screenEvents(agent.session)[0], held = Promise.withResolvers(), release = Promise.withResolvers();
+  const busy = agent.runMaintenance(async () => {
+    held.resolve();
+    await release.promise;
+    agent.session.append('user/message', f.input('只保留新的上下文。'), {
+      surfaceOp: { op: 'replace', startSeq: old.seq, endSeq: old.seq }, sourceEventSeqs: [old.seq],
+    });
+  });
+  await held.promise;
+  let receipt;
+  try { receipt = await f.screen.append({ ...marker, text: '这段不应重新放进对话。' }); }
+  finally { release.resolve(); await busy; }
+  assert.equal(receipt.status, 'queued');
+  await agent.whenIdle();
+  assert.deepEqual(screenEvents(agent.session).map(event => event.data.message.content[0].text), [marker.text]);
+});
+
+test('a legacy direction removed from the active Host history stays removed', options, async t => {
+  const f = await fixture(t), marker = line(f.agent.id, '[表情:开心]');
+  assert.equal((await f.agent.dshGoAppendScreenLine(marker)).status, 'appended');
+  const old = screenEvents(f.agent.session)[0];
+  f.agent.session.append('user/message', f.input('只保留这段新上下文。'), {
+    surfaceOp: { op: 'replace', startSeq: old.seq, endSeq: old.seq }, sourceEventSeqs: [old.seq],
+  });
+  await f.ctx.sessions.flush(f.agent.session);
+  await f.disposeAgent();
+  const { agent } = await f.ctx.agents.resume({ resumeSessionId: marker.sessionId, agentOptions: f.route,
+    setup: async ac => { await f.ctx.agentPresets.mount(ac, 'dsh-go-companion-full'); } });
+  const words = '不要重新放入旧上下文。';
+  assert.equal((await f.screen.append({ ...marker, text: words })).status, 'duplicate');
+  assert.deepEqual(screenEvents(agent.session).map(event => event.data.message.content[0].text), [marker.text]);
+  await f.send(agent, '现在呢？');
+  assert(!JSON.stringify(f.requests.at(-1).body.messages).includes(words));
+});
+
+for (const latestDetail of [true, false]) {
+  test(`screen metadata belongs to the selected legacy or corrected message (new detail: ${latestDetail})`, options, async t => {
+    const f = await fixture(t), old = { ...line(f.agent.id, '[动作:点头]'), saw: '旧窗台上的花。' };
+    assert.equal((await f.agent.dshGoAppendScreenLine(old)).status, 'appended');
+    await f.disposeAgent();
+    const { agent } = await f.ctx.agents.resume({ resumeSessionId: old.sessionId, agentOptions: f.route,
+      setup: async ac => { await f.ctx.agentPresets.mount(ac, 'dsh-go-companion-full'); } });
+    const correction = { ...old, text: '港口的灯亮了。', saidAtUtc: old.saidAtUtc + 321 };
+    if (latestDetail) correction.saw = '新港口的蓝灯。';
+    else delete correction.saw;
+    assert.equal((await f.screen.append(correction)).status, 'appended');
+    const [marker, words] = screenEvents(agent.session).map(event => event.data.message);
+    const select = messages => f.promptContext.forRequest(agent, { sessionId: agent.id, messages }).messages;
+    const oldOnly = select([marker]), newOnly = select([words]);
+    const oldText = JSON.stringify(oldOnly), newText = JSON.stringify(newOnly);
+    assert(oldText.includes(old.saw));
+    assert(oldText.includes(String(old.saidAtUtc)));
+    assert(!oldText.includes(String(correction.saidAtUtc)));
+    assert(!newText.includes(old.saw));
+    assert.equal(newText.includes('新港口的蓝灯。'), latestDetail);
+    assert.equal(newText.includes(String(correction.saidAtUtc)), latestDetail);
+    assert.deepEqual(select([marker, words]), newOnly);
+    assert.deepEqual(select(oldOnly), oldOnly);
+    assert.deepEqual(select(newOnly), newOnly);
+
+    const revised = screenEvents(agent.session)[1];
+    agent.session.append('user/message', f.input('旧消息仍在，移出后来的消息。'), {
+      surfaceOp: { op: 'replace', startSeq: revised.seq, endSeq: revised.seq }, sourceEventSeqs: [revised.seq],
+    });
+    await f.send(agent, '现在的上下文是什么？');
+    const sent = JSON.stringify(f.requests.at(-1).body.messages);
+    assert(sent.includes(old.text));
+    assert(sent.includes(old.saw));
+    assert(!sent.includes(correction.text));
+    assert(!sent.includes('新港口的蓝灯。'));
+  });
+}
+
+for (const cold of [false, true]) {
+  test(`a model receives the displayed words of stored screen lines (cold=${cold})`, options, async t => {
+    const literal = '普通回答里逐字引用【动作：抬头】。';
+    const f = await fixture(t, { transport: () => textResponse(literal) });
+    await f.send(f.agent, '请读出那串符号。');
+    const first = { ...line(f.agent.id, '  船\0【动作：挥手】 桨划开了水。 '), saw: '渡船从岸边开走' };
+    const second = line(f.agent.id, '巷[act【动作：轻笑】ion:smile]口的黄灯。');
+    for (const item of [first, second]) assert.equal((await f.screen.append(item)).status, 'appended');
+    let agent = f.agent;
+    if (cold) {
+      await f.disposeAgent();
+      ({ agent } = await f.ctx.agents.resume({ resumeSessionId: first.sessionId, agentOptions: f.route,
+        setup: async ctx => { await f.ctx.agentPresets.mount(ctx, 'dsh-go-companion-full'); } }));
+    }
+    const human = '我输入的【动作：挥手】是什么意思？';
+    await f.send(agent, human);
+    const outgoing = f.requests.at(-1).body.messages;
+    const parts = role => outgoing.filter(message => message.role === role).flatMap(message => message.content.map(part => part.text));
+    const spoken = parts('assistant');
+    assert.deepEqual(screenEvents(agent.session).map(event => event.data.message.content[0].text), [first.text, second.text]);
+    assert(spoken.includes(literal) && parts('user').includes(human));
+    assert.equal(spoken.filter(text => text?.includes(first.saw)).length, 1);
+    assert(spoken.includes('船桨划开了水。') && spoken.includes('巷口的黄灯。'));
+    assert(!spoken.includes(first.text) && !spoken.includes(second.text));
+  });
+}

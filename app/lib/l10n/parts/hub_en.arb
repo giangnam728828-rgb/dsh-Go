@@ -7,6 +7,8 @@
   "hubSessionChangedFiles": "Files changed",
   "hubSessionTrajectoryHint": "Steps and time for each turn appear here",
   "hubSessionLoadEarlier": "Load earlier turns",
+  "hubSessionShowInChat": "Show in chat",
+  "hubSessionShowSteps": "Show steps",
   "hubSessionError": "Error",
   "hubSessionInterrupted": "Interrupted",
   "hubSessionOutputLimit": "Output limit reached",
@@ -76,7 +78,7 @@
   "hubSettingsOrApiKey": "Or add an API key",
   "hubPluginShare": "Share plugin",
   "hubPluginDetails": "Plugin details",
-  "hubPluginFeatured": "Featured on dshfind",
+  "hubPluginFeatured": "Editor’s pick",
   "hubPluginWebOnly": "Web only",
   "hubPluginStars": "Stars",
   "hubPluginSource": "Source",
@@ -228,6 +230,9 @@
   "easterEggBadgeVoyagerTitle": "Horizon Voyager",
   "easterEggBadgeVoyagerDesc": "Visited the chimneys.ai shore or linked a distant host",
   "easterEggBadgeVoyagerHint": "Clue: Visit chimneys.ai above, or add a remote host",
+  "easterEggBadgeWorkshopTitle": "Workshop Creator",
+  "easterEggBadgeWorkshopDesc": "Your creation is live in the Workshop for other captains to enjoy",
+  "easterEggBadgeWorkshopHint": "Clue: Publish an approved creation in the Workshop",
   "stargazerBadgeTitle": "Stargazer",
   "stargazerBadgeDesc": "Lit a star for DSH Go on GitHub · Engraved for @{login}",
   "@stargazerBadgeDesc": {
@@ -285,5 +290,96 @@
   "stargazerForgedBody": "Displayed permanently on About and in your Keepsake Box—and someone in the Companion Cabin has a thank-you waiting for you.",
   "stargazerEngravedAccount": "Engraved for",
   "stargazerEngravedDate": "Starred on",
-  "stargazerSwitchAccount": "Switch GitHub account"
+  "stargazerSwitchAccount": "Switch GitHub account",
+  "whaleIslandTitle": "Whale Island · 3D Cabin",
+  "whaleIslandNumberedTitle": "Whale Island #{serialNo}",
+  "@whaleIslandNumberedTitle": {
+    "placeholders": {
+      "serialNo": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandCardLitPendingSubtitle": "The warm lamp is lit · Sync your global island number",
+  "whaleIslandOneTapStarCta": "Star on GitHub & claim your island",
+  "whaleIslandVerifyNowSignedIn": "Already starred? Verify @{login}",
+  "@whaleIslandVerifyNowSignedIn": {
+    "placeholders": {
+      "login": {
+        "type": "String"
+      }
+    }
+  },
+  "whaleIslandVerifyNowConnect": "Already starred? Connect GitHub to claim",
+  "whaleIslandReturnGuideSignedIn": "Return here after starring—we'll verify and engrave your number automatically",
+  "whaleIslandReturnGuideSignIn": "Once you've starred, connect GitHub in one step to claim your unique number",
+  "whaleIslandDaysTogether": "{days, plural, =1{1 day together} other{{days} days together}}",
+  "@whaleIslandDaysTogether": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandMoodNight": "Night",
+  "whaleIslandMoodSunset": "Sunset",
+  "whaleIslandMoodMorning": "Morning",
+  "whaleIslandCamOverview": "Overview",
+  "whaleIslandCamWhale": "Whale",
+  "whaleIslandCamPlaque": "Plaque",
+  "whaleIslandSyncNumber": "Sync island number",
+  "whaleIslandSyncingNumber": "Claiming your global island number…",
+  "whaleIslandClaimSyncError": "Your Star is verified! Couldn't reach the island registry right now—tap Sync island number anytime to claim your sequential number.",
+  "whaleIslandClaimUnauthorized": "Your GitHub sign-in expired. Reconnect GitHub to sync your island number.",
+  "whaleIslandStageLoading": "Lighting the 3D cabin lamp…",
+  "whaleIslandStageUnavailable": "Couldn't load the 3D Whale Island scene right now. Please try again.",
+  "whaleIslandZeroScopeNote": "Zero write scope · Checks public star status only",
+  "whaleIslandUnlockCelebration": "Welcome home, keeper of Whale Island #{serialNo}",
+  "@whaleIslandUnlockCelebration": {
+    "placeholders": {
+      "serialNo": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandStatsScarcity": "{claimed} stargazers settled · Next NO. {nextSerial}",
+  "@whaleIslandStatsScarcity": {
+    "placeholders": {
+      "claimed": {
+        "type": "int"
+      },
+      "nextSerial": {
+        "type": "String"
+      }
+    }
+  },
+  "whaleIslandSettingsEntryTitle": "Whale Island · 3D Diorama",
+  "whaleIslandSettingsEntryUnlit": "Star to claim your own number",
+  "whaleIslandEntryValueUnlit": "Star to claim",
+  "whaleIslandSettingsEntryLit": "Island #{serial} · Enter 360° diorama",
+  "@whaleIslandSettingsEntryLit": {
+    "placeholders": {
+      "serial": {
+        "type": "int"
+      }
+    }
+  },
+  "whaleIslandStarPromptCardTitle": "Star to claim your unique numbered 3D diorama",
+  "whaleIslandStarPromptCardSub": "829,440 unique rooms · Embossed serial nameplate",
+  "whaleIslandStarPromptPreviewBtn": "Preview 3D",
+  "whaleIslandPosterBtn": "Card",
+  "whaleIslandPosterTitle": "Whale Island card",
+  "whaleIslandPosterSave": "Save to Photos",
+  "whaleIslandPosterShare": "Share card",
+  "whaleIslandPosterSaved": "Saved to Photos",
+  "whaleIslandPosterSaveFailed": "Couldn't save—try system share instead",
+  "whaleIslandPosterUnlitHint": "Star DSH Go to get your number",
+  "whaleIslandCardUnnumbered": "Whale Island · unnumbered",
+  "whaleIslandCardPalette": "Card colours",
+  "whaleIslandCardVerseCreamStudio": "Afternoon light on the canvas.\nNothing is in a hurry.",
+  "whaleIslandCardVerseMidnightGalaxy": "Deep in the night,\nthe stars and the lamp are still awake.",
+  "whaleIslandCardVerseForestLetter": "Halfway through a letter,\nthe trees outside turned a little greener.",
+  "whaleIslandCardVerseSunsetAmber": "As the sun went down,\nthe little house lit up.",
+  "whaleIslandCardVerseDeepseaCabin": "Outside, the deep sea.\nInside, a warm lamp.",
+  "whaleIslandCardVerseSakuraLoft": "The tea half cold,\nthe blossoms still falling."
 }
