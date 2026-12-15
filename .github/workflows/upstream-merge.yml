@@ -99,6 +99,63 @@ jobs:
                 git add -- "$f"
                 echo "take upstream, underscore fixed: $f"
                 ;;
+              # 设置页 golden 基准图：上游改了布局，取上游的；后面 Re-render 步骤会重渲染。
+              app/test/*goldens*.png)
+                git checkout --theirs -- "$f"
+                git add -- "$f"
+                echo "take upstream golden: $f"
+                ;;
+              # main.dart：取上游新代码（含 deferred warmup 等），再补回 fork 的自动备份入口。
+              app/lib/main.dart)
+                git checkout --theirs -- "$f"
+                python3 - "$f" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("import 'app.dart';", "import 'app.dart';\nimport 'backup/auto_backup.dart';", 1)
+s = s.replace(
+    "  runApp(const ProviderScope(child: DshApp()));\n",
+    "  runApp(const ProviderScope(child: DshApp()));\n"
+    "  // Backup: once per launch, only while the engine is idle.\n"
+    "  unawaited(const AutoBackup().runIfDue());\n",
+    1,
+)
+open(p, 'w').write(s)
+PYEOF
+                git add -- "$f"
+                echo "take upstream + re-inject backup entry: $f"
+                ;;
+              # 设置页：取上游新代码（slim mode / 鲸鱼岛 / 字号控件等），删掉上游本地的
+              # SettingsHues 定义（fork 已移到 settings_widgets.dart，两边都 import 了它），
+              # 再补回 fork 的「备份与恢复」入口。
+              app/lib/ui/settings/settings_screen.dart)
+                git checkout --theirs -- "$f"
+                python3 - "$f" <<'PYEOF'
+import sys, re
+p = sys.argv[1]
+s = open(p).read()
+# fork 把 SettingsHues 移到了 settings_widgets.dart；此处删掉上游的重复定义。
+s = re.sub(r"\n/// One hue per group on the hub: rows of a group share it\.\nabstract final class SettingsHues \{[^}]*\}\n", "\n", s, count=1)
+s = s.replace("import 'background_guide_page.dart';", "import 'background_guide_page.dart';\nimport 'backup_page.dart';", 1)
+priv = """            SettingsTile(
+              icon: AppIcons.privacy,
+              tint: SettingsHues.general,
+              spot: SettingsIndex.entry(SettingsPageId.privacy),
+              onTap: () => _push(context, const PrivacyPage()),
+            ),"""
+assert priv in s, "privacy tile anchor missing"
+s = s.replace(priv, priv + """
+            SettingsTile(
+              icon: AppIcons.archive,
+              tint: SettingsHues.general,
+              spot: SettingsIndex.entry(SettingsPageId.backup),
+              onTap: () => _push(context, const BackupPage()),
+            ),""", 1)
+open(p, 'w').write(s)
+PYEOF
+                git add -- "$f"
+                echo "take upstream + re-inject backup entry: $f"
+                ;;
               *)
                 echo "$f" >> /tmp/unresolved.txt
                 ;;
@@ -193,7 +250,13 @@ jobs:
         env:
           DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
         run: |
-          flutter test --no-pub --update-goldens --concurrency=2 --reporter github test/shell/shell_golden_test.dart 2>&1 | tail -20
+          for t in \
+            test/shell/shell_golden_test.dart \
+            test/settings/settings_ia_golden_test.dart \
+            test/plugins/seats/seats_pages_test.dart; do
+            echo "=== re-render $t ==="
+            flutter test --no-pub --update-goldens --concurrency=2 --reporter github "$t" 2>&1 | tail -15
+          done
 
       - name: Commit merge
         run: |
