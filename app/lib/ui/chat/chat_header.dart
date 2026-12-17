@@ -11,11 +11,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../desktop/platform.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agents_state.dart' show headerAgentsProvider;
 import '../../state/header_schedule_state.dart';
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../agents/header_agents.dart';
+import '../hive/hive_key.dart';
 import '../common/fluid_bits.dart';
 import '../common/progressive_blur.dart';
 import '../common/smooth_size.dart';
@@ -66,6 +68,7 @@ class ChatHeader extends ConsumerStatefulWidget {
     this.onNewChat,
     this.onCall,
     this.scrolledUnder,
+    this.dshSession = true,
   });
 
   final String title;
@@ -96,6 +99,10 @@ class ChatHeader extends ConsumerStatefulWidget {
   /// something to fade (same as every secondary page, see `AppPage`). Null
   /// when nothing scrolls (new chat): no fade.
   final ValueListenable<double>? scrolledUnder;
+
+  /// Over a DSH conversation: its schedules and its parent agent show. An
+  /// external agent's chat (Claude Code, Codex…) has neither.
+  final bool dshSession;
 
   /// 顶栏的高度(不含状态栏),与二级页面的返回键栏一致。列表顶部留白按它算。
   static const barHeight = 56.0;
@@ -153,7 +160,7 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
     final titleFloor = _titleFloor(context, statusStyle);
     // The schedule clock widens the pill by this much over its plain right
     // padding, while the bar can afford it (see [_HeaderRow]).
-    final scheduled = ref.watch(headerSchedulesProvider.select((s) => s.shown));
+    final scheduled = widget.dshSession && ref.watch(headerSchedulesProvider.select((s) => s.shown));
     final clockExtra = scheduled ? HeaderScheduleCap.extraFor(pillHeight) : 0.0;
     // Wide windows: next to the rail (it has its own ≡) the key goes, and ≡
     // says what it does there (fold or unfold the list).
@@ -173,8 +180,10 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                   valueListenable: widget.scrolledUnder!,
                   builder: (context, t, child) {
                     if (t <= 0) return const SizedBox.shrink();
-                    final fadeHeight = top + barHeight + 24;
-                    final feather = math.min(fadeHeight, 56.0);
+                    // On desktop the chat list starts cleanly below [barHeight], so keep
+                    // the top veil solid across the header and feather softly below it.
+                    final feather = isDesktop ? 18.0 : math.min(top + barHeight + 24, 56.0);
+                    final fadeHeight = top + barHeight + (isDesktop ? feather : 24.0);
                     final blurOverlap = math.min(math.max(0.0, fadeHeight - feather), 6.0);
                     final blurHeight = math.min(fadeHeight, feather + blurOverlap);
                     final blurTop = fadeHeight - blurHeight;
@@ -208,11 +217,17 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                       ),
                     );
                   },
-                  child: TopFade(height: top + barHeight + 24, feather: math.min(top + barHeight + 24, 56.0)),
+                  child: TopFade(
+                    height: top + barHeight + (isDesktop ? 18.0 : 24.0),
+                    feather: isDesktop ? 18.0 : math.min(top + barHeight + 24, 56.0),
+                  ),
                 ),
         ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(12, top, 12, 0),
+        // A computer's wide window: keep the keys near the reading column purely in layout
+        // so sidebar folding and window resizing never rebuild the header glass pills.
+        _DesktopHeaderPadding(
+          desktop: isDesktop,
+          top: top,
           child: BackdropGroup(
             child: SizedBox(
               key: const ValueKey('chat-header-bar'),
@@ -275,7 +290,7 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    _ChatHeaderTitle(widget.title, style: titleStyle),
+                                    _ChatHeaderTitle(widget.title, style: titleStyle, parent: widget.dshSession),
                                     _StatusLine(
                                       status: Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -317,7 +332,11 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                                   ],
                                 ),
                               ),
-                              end: HeaderScheduleCap(pillHeight: pillHeight),
+                              // Not a DSH session: no clock, only the pill's
+                              // own right padding, as the cap draws with none.
+                              end: widget.dshSession
+                                  ? HeaderScheduleCap(pillHeight: pillHeight)
+                                  : const SizedBox(width: HeaderScheduleCap.padding),
                             ),
                           ),
                         ),
@@ -339,6 +358,8 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      // 蜂巢, always here once there is one: the way back to everybody from any conversation.
+                      HeaderHiveKey(style: headerButtonStyle, gap: HeaderTrailingSlot.gap),
                       SmoothSize(
                         duration: AppMotion.of(context, AppMotion.quick),
                         child: widget.onCall == null
@@ -429,6 +450,87 @@ class _ChipSlot extends SingleChildRenderObjectWidget {
 }
 
 class _RenderChipSlot extends RenderProxyBox {}
+
+/// Computes the desktop header's horizontal inset in [performLayout] from the bar's
+/// live width constraints rather than subscribing [ChatHeader] to [MediaQuery.sizeOf].
+class _DesktopHeaderPadding extends SingleChildRenderObjectWidget {
+  const _DesktopHeaderPadding({required this.desktop, required this.top, super.child});
+
+  final bool desktop;
+  final double top;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderDesktopHeaderPadding(desktop, top);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderDesktopHeaderPadding renderObject) {
+    renderObject
+      ..desktop = desktop
+      ..top = top;
+  }
+}
+
+class _RenderDesktopHeaderPadding extends RenderShiftedBox {
+  _RenderDesktopHeaderPadding(this._desktop, this._top) : super(null);
+
+  bool _desktop;
+  set desktop(bool value) {
+    if (_desktop == value) return;
+    _desktop = value;
+    markNeedsLayout();
+  }
+
+  double _top;
+  set top(double value) {
+    if (_top == value) return;
+    _top = value;
+    markNeedsLayout();
+  }
+
+  double _sideFor(BoxConstraints constraints) => _desktop && constraints.hasBoundedWidth
+      ? math.max(12.0, (constraints.maxWidth - AppSpace.readingWidth - 240) / 2).floorToDouble()
+      : 12.0;
+
+  @override
+  double computeMinIntrinsicWidth(double height) =>
+      (child?.getMinIntrinsicWidth(math.max(0.0, height - _top)) ?? 0) + 24.0;
+
+  @override
+  double computeMaxIntrinsicWidth(double height) =>
+      (child?.getMaxIntrinsicWidth(math.max(0.0, height - _top)) ?? 0) + 24.0;
+
+  @override
+  double computeMinIntrinsicHeight(double width) =>
+      (child?.getMinIntrinsicHeight(math.max(0.0, width - 24.0)) ?? 0) + _top;
+
+  @override
+  double computeMaxIntrinsicHeight(double width) =>
+      (child?.getMaxIntrinsicHeight(math.max(0.0, width - 24.0)) ?? 0) + _top;
+
+  @override
+  Size computeDryLayout(covariant BoxConstraints constraints) {
+    final child = this.child;
+    final side = _sideFor(constraints);
+    if (child == null) return constraints.constrain(Size(side * 2, _top));
+    final inner = constraints.deflate(EdgeInsets.fromLTRB(side, _top, side, 0));
+    final childSize = child.getDryLayout(inner);
+    return constraints.constrain(Size(childSize.width + side * 2, childSize.height + _top));
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    final side = _sideFor(constraints);
+    if (child == null) {
+      size = constraints.constrain(Size(side * 2, _top));
+      return;
+    }
+    final inner = constraints.deflate(EdgeInsets.fromLTRB(side, _top, side, 0));
+    child.layout(inner, parentUsesSize: true);
+    (child.parentData! as BoxParentData).offset = Offset(side, _top);
+    size = constraints.constrain(Size(child.size.width + side * 2, child.size.height + _top));
+  }
+}
 
 /// The bar's pieces on one line: the left key (≡ or the breadcrumb), the
 /// title pill, the trailing pieces (agents capsule, model chip) and the
@@ -784,17 +886,20 @@ class _RenderStatusLine extends RenderBox
 
 /// 顶栏标题文字：开启 `AppMotion.textScramble` 时零抖动解码过渡，关闭时保持原 [HeaderTitleText]。
 class _ChatHeaderTitle extends ConsumerWidget {
-  const _ChatHeaderTitle(this.title, {this.style});
+  const _ChatHeaderTitle(this.title, {this.style, this.parent = true});
 
   final String title;
   final TextStyle? style;
+
+  /// A subagent's chat shows its parent's name ([ChatHeader.dshSession]).
+  final bool parent;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!AppMotion.textScramble(context)) {
       return HeaderTitleText(title, style: style);
     }
-    final sessionId = ref.watch(currentSessionProvider);
+    final sessionId = this.parent ? ref.watch(currentSessionProvider) : null;
     final parent = sessionId == null ? null : ref.watch(headerAgentsProvider(sessionId)).parent;
     final shown = parent?.label ?? title;
     return TextScramble(shown, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);

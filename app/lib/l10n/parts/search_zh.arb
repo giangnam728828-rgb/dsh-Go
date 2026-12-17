@@ -98,6 +98,7 @@
   "searchKwCommandTimeout": "超时,命令超时,时间限制",
   "searchKwWebSearchKey": "搜索 Key,联网 Key",
   "searchKwChatLogUpload": "隐私,日志,上传日志,对话日志",
+  "searchKwPairComputer": "电脑,扫码,配对,桌面端,局域网",
   "searchKwAddSshHost": "SSH,添加主机,连接电脑",
   "searchKwRemoteAutoConnect": "自动连接,启动时连接",
   "searchKwPermissionCurrent": "本对话都允许,这个对话,当前权限",
@@ -131,5 +132,6 @@
   "searchKwUsageStats": "统计,使用统计,匿名,隐私,数据,改进,遥测,分析",
   "searchKwQuickPanel": "左滑,快捷入口,手势,滑动,目录,自定义目录,快捷,常用入口",
   "searchNeedsSlimShown": "已在精简模式里收起",
-  "searchKwSlimMode": "精简,简洁,收起,隐藏,功能太多,臃肿,伙伴,小屋,酒馆,桌宠,宠物,鲸屿,社区,论坛"
+  "searchKwSlimMode": "精简,简洁,收起,隐藏,功能太多,臃肿,伙伴,小屋,酒馆,桌宠,宠物,鲸屿,社区,论坛",
+  "searchKwAgents": "Agent,Claude,Codex,Antigravity,agy,外部 Agent,登录 Agent,权限模式,跳过权限"
 }

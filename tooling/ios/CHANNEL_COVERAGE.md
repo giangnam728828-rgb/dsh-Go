@@ -1,6 +1,6 @@
 # iOS 原生通道核对
 
-Flutter 的 `MethodChannel` 即使 iOS 未注册同名通道也能编译通过。当前 `app/lib` 直接声明的 55 条 `dsh/*` 通道中，iOS 注册或显式提供空事件流的有 36 条，其余 19 条按来源归类如下。`tooling/ios/test-channel-contract.py` 自动校验语音方法与 iOS 分发器一致，并要求任何新增共享通道在 iOS 注册或于下表及脚本例外集中明确登记。
+Flutter 的 `MethodChannel` 即使 iOS 未注册同名通道也能编译通过。当前 `app/lib` 直接声明的 57 条 `dsh/*` 通道中，iOS 注册或显式提供空事件流的有 36 条，其余 21 条按来源归类如下。`tooling/ios/test-channel-contract.py` 自动校验语音方法与 iOS 分发器一致，并要求任何新增共享通道在 iOS 注册或于下表及脚本例外集中明确登记。
 
 下表按源码调用路径记录没有同名 iOS 通道的情况：
 
@@ -20,11 +20,13 @@ Flutter 的 `MethodChannel` 即使 iOS 未注册同名通道也能编译通过�
 | `dsh/phone/preview` | Android 后台预览流 | iOS 后台预览能力未对齐 |
 | `dsh/phone/trace` | 手机操控按步计时的导出，只在 Android 开发者选项里 | iOS 没有同一套原生手机操控，暂不移植 |
 | `dsh/phone/operator` | 手机快档仅接 Android；`app.dart` 只在 `Platform.isAndroid` 时挂载桥，iOS 目录不发布 `task` | 本轮不移植，无需注册占位通道 |
+| `dsh/phone/settings_observing` | Android 手机设置页状态轮询租约（`operatingSystemProvider == 'android'` 门控）；离开设置页时暂停 2s 轮询 | iOS 没有同一套原生手机操控，无需移植 |
 | `dsh/picture_shortcut` | 缺失时返回“不支持” | iOS 快捷方式用另一入口 |
 | `dsh/secrets` | iOS 使用 Keychain 的 FlutterSecureStorage | 无需移植 OHOS 密钥接口 |
 | `dsh/streaming_asr` | 仅 OHOS（`operatingSystemProvider == 'ohos'`）：系统流式识别做实时字幕；iOS 走 `dsh/voice` 与模型 | 无需移植 |
 | `dsh/update` | Android 应用内安装器 | iOS 更新入口需单独设计，不能复用 APK 安装 |
 | `dsh/web-files` | 仅 Android WebView 显式连接此选择器 | 核对 iOS WebKit 文件上传实际行为 |
+| `dsh/windows` | 仅 Windows 桌面端（系统托盘、窗口控制与防火墙提权）；`Platform.isWindows` 门控 | 无需移植 |
 
 同名通道的**方法**也需核对：`dsh/media` 的 `saveVideoFile` 已补成 iOS 相册写入（编译和静态契约已验证，实际相册写入尚未做）；`dsh/voice` 的 `streamingPcm` 仍缺少 iOS 原生实时 PCM 帧（调用方捕获失败后回退到原来的识别方式）；`dsh/pet_overlay` 的 `configureCompanion` 和 `reloadPack` 在 iOS 宠物画中画中尚无对应处理，因此 iOS 设置不再提供网页伙伴悬浮渲染选择，控制器也不会启动该路线。App 内伙伴页面不受此限制。`dsh/notify/actions` 在 iOS 注册为空事件流，不属于缺失通道。
 

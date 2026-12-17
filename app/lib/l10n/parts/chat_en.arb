@@ -57,6 +57,16 @@
   "chatInterruptHint": "Stop the current task and handle this first",
   "chatQueue": "Queue",
   "chatQueueHint": "Send after this turn",
+  "chatDictateMore": "Keep talking",
+  "chatDictateMoreHint": "Your words go into the draft",
+  "chatKeyContextSemantics": "Context {percent} used",
+  "@chatKeyContextSemantics": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
   "chatWithdrawnEditable": "Undone. Edit and send again.",
   "chatWithdrawn": "Undone",
   "chatAttachmentLimit": "{count, plural, =1{Up to 1 attachment per message} other{Up to {count} attachments per message}}",
@@ -184,6 +194,9 @@
   "chatApproveTool": "Allow “{name}”?",
   "chatDecline": "Decline",
   "chatAllowOnce": "Allow once",
+  "chatAllowSimilar": "Allow similar",
+  "chatAllowSimilarRule": "Allow similar · {rule}",
+  "chatAllowSessionBypass": "Allow all in this chat",
   "chatAllowForChat": "Allow for chat",
   "chatSaveToDownloads": "Save to Downloads",
   "chatCopyPath": "Copy path",
