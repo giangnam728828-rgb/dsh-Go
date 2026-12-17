@@ -1,0 +1,52 @@
+# 把 apk-latest 里的指定 APK 打包成 ZIP 再传回 release，给出可直接下载的 .zip 直链。
+# 手机浏览器直接下 .apk 有时会被拦或安装失败，ZIP 更稳。
+name: Pack APK as ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要打包的版本（如 2.1.0）'
+        required: true
+        default: '2.1.0'
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download APK from apk-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -e
+          apk="dsh-go-${VERSION}-arm64.apk"
+          echo "downloading $apk"
+          gh release download apk-latest --repo "$GITHUB_REPOSITORY" --pattern "$apk" --dir out
+          ls -lh out/
+
+      - name: Zip it
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -e
+          cd out
+          zip -9 "dsh-go-${VERSION}-arm64.zip" "dsh-go-${VERSION}-arm64.apk"
+          sha256sum "dsh-go-${VERSION}-arm64.zip" | tee "dsh-go-${VERSION}-arm64.zip.sha256"
+          ls -lh
+
+      - name: Upload ZIP to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release upload apk-latest out/*.zip out/*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          echo "=== uploaded ==="
+          gh release view apk-latest --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
