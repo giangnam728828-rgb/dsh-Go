@@ -1,0 +1,12 @@
+{
+  "scope": "dsh-TUI src/agent-backends.ts bundled with esbuild (ws, yaml inlined; the Claude Agent SDK stays a dynamic import resolved at run time)",
+  "source": "https://github.com/ccch1mneyyy/dsh-TUI",
+  "version": "0.21.2",
+  "commit": "ede33a9878c0a011468fdf54b2f699169f7e8ecf",
+  "files": {
+    "agent-backends.mjs": {
+      "bytes": 1168619,
+      "sha256": "0fc0bd4f176164f7191085c2d9c8b5637658da5c8c9ee4ac02babf2e45335f4b"
+    }
+  }
+}

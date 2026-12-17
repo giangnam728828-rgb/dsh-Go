@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../pets/pet_signals.dart' show petTakesWhaleProvider;
@@ -24,7 +25,10 @@ class ChatSuggestion {
       _prompt = prompt,
       _defaultIndex = null;
 
-  const ChatSuggestion._default(this.icon, this._defaultIndex, this.tint) : _label = null, _prompt = null, _detail = null;
+  const ChatSuggestion._default(this.icon, this._defaultIndex, this.tint)
+    : _label = null,
+      _prompt = null,
+      _detail = null;
 
   final IconData icon;
   final SuggestionTint tint;
@@ -71,39 +75,66 @@ const defaultSuggestions = <ChatSuggestion>[
 
 /// Tips about using DSH Go, one at a time under the suggestions. Each names
 /// a gesture or entry the app really has (see the handlers it describes):
-/// none about what 精简模式 put away ([hidden]).
-List<String> defaultTips({Set<SlimFeature> hidden = const {}}) => [
-  appL10n.viewTipSteer,
-  appL10n.viewTipMidRun,
-  appL10n.viewTipSlash,
-  appL10n.viewTipMention,
-  appL10n.viewTipReplyMenu,
-  appL10n.viewTipEditResend,
-  appL10n.viewTipQuote,
-  appL10n.viewTipTitleDetails,
-  appL10n.viewTipContextRing,
-  appL10n.viewTipDrawerMenu,
-  appL10n.viewTipSearch,
-  appL10n.viewTipSettingsSearch,
-  appL10n.viewTipModelHere,
-  appL10n.viewTipQuickPanel,
-  appL10n.viewTipFolderNewChat,
-  appL10n.viewTipSwitchHost,
-  appL10n.viewTipPasteImage,
-  appL10n.viewTipLauncher,
-  if (!hidden.contains(SlimFeature.pets)) ...[appL10n.viewTipPetBubble, appL10n.viewTipPetPlay],
-  appL10n.viewTipActivityStrip,
-  appL10n.viewTipImageZoom,
-  appL10n.viewTipQueuedRecall,
-  appL10n.viewTipKeyboard,
-  appL10n.viewTipShareIn,
-  appL10n.viewTipShareSelect,
-  appL10n.viewTipChartDrag,
-  appL10n.viewTipCopyPath,
-  if (!hidden.contains(SlimFeature.companion)) appL10n.viewTipCompanion,
-  appL10n.viewTipAnswerInline,
-  appL10n.viewTipWallpaper,
-];
+/// none about what 精简模式 put away ([hidden]), and on desktop none about
+/// mobile-only gestures (long-press, swipe, launcher icon, floating pets).
+List<String> defaultTips({Set<SlimFeature> hidden = const {}}) {
+  if (isDesktop) {
+    return [
+      appL10n.desktopTipSteer,
+      appL10n.viewTipMidRun,
+      appL10n.viewTipSlash,
+      appL10n.viewTipMention,
+      appL10n.desktopTipReplyMenu,
+      appL10n.desktopTipEditResend,
+      appL10n.viewTipQuote,
+      appL10n.viewTipTitleDetails,
+      appL10n.viewTipContextRing,
+      appL10n.desktopTipDrawerMenu,
+      appL10n.desktopTipSearch,
+      appL10n.viewTipSearch,
+      appL10n.viewTipModelHere,
+      appL10n.viewTipActivityStrip,
+      appL10n.viewTipQueuedRecall,
+      appL10n.desktopTipShortcuts,
+      appL10n.viewTipChartDrag,
+      appL10n.desktopTipCopyPath,
+      appL10n.viewTipAnswerInline,
+      appL10n.viewTipWallpaper,
+    ];
+  }
+  return [
+    appL10n.viewTipSteer,
+    appL10n.viewTipMidRun,
+    appL10n.viewTipSlash,
+    appL10n.viewTipMention,
+    appL10n.viewTipReplyMenu,
+    appL10n.viewTipEditResend,
+    appL10n.viewTipQuote,
+    appL10n.viewTipTitleDetails,
+    appL10n.viewTipContextRing,
+    appL10n.viewTipDrawerMenu,
+    appL10n.viewTipSearch,
+    appL10n.viewTipSettingsSearch,
+    appL10n.viewTipModelHere,
+    appL10n.viewTipQuickPanel,
+    appL10n.viewTipFolderNewChat,
+    appL10n.viewTipSwitchHost,
+    appL10n.viewTipPasteImage,
+    appL10n.viewTipLauncher,
+    if (!hidden.contains(SlimFeature.pets)) ...[appL10n.viewTipPetBubble, appL10n.viewTipPetPlay],
+    appL10n.viewTipActivityStrip,
+    appL10n.viewTipImageZoom,
+    appL10n.viewTipQueuedRecall,
+    appL10n.viewTipKeyboard,
+    appL10n.viewTipShareIn,
+    appL10n.viewTipShareSelect,
+    appL10n.viewTipChartDrag,
+    appL10n.viewTipCopyPath,
+    if (!hidden.contains(SlimFeature.companion)) appL10n.viewTipCompanion,
+    appL10n.viewTipAnswerInline,
+    appL10n.viewTipWallpaper,
+  ];
+}
 
 /// 当前时间的来源(测试里固定它,让问候语可复现)。
 @visibleForTesting
@@ -162,6 +193,9 @@ class ChatEmptyState extends StatelessWidget {
     this.options,
     this.tips,
     this.tipStart,
+    this.hero,
+    this.title,
+    this.subtitle,
   });
 
   final bool connected;
@@ -198,6 +232,18 @@ class ChatEmptyState extends StatelessWidget {
 
   /// The first tip shown (tests); defaults to a random one.
   final int? tipStart;
+
+  /// Another page's own head (an external agent's mark) in place of the
+  /// theme's: shown whatever the theme's hero style, and kept while the pet
+  /// is drawn. Null: the theme's whale tail, badge or glyph.
+  final Widget? hero;
+
+  /// In place of the greeting (an agent's name).
+  final String? title;
+
+  /// In place of the subtitle in every state, shown even where the theme
+  /// hides the connected one; empty shows none.
+  final String? subtitle;
 
   /// 测试注入;默认取当前时间。
   final DateTime? now;
@@ -240,26 +286,28 @@ class ChatEmptyState extends StatelessWidget {
       color: theme.colorScheme.onSurface,
     );
     final greetingStyle = emptySpec.useReadingFontForGreeting
-        ? themeStyle.readingTextStyle(baseGreeting).copyWith(
-            fontSize: (compact ? 24 : 32) * themeStyle.typography.headingScale,
-          )
+        ? themeStyle
+              .readingTextStyle(baseGreeting)
+              .copyWith(fontSize: (compact ? 24 : 32) * themeStyle.typography.headingScale)
         : baseGreeting;
     final effectiveSlotGap = compact ? 10.0 : slotGap;
     final effectiveOptionsGap = compact ? 8.0 : optionsGap;
     final effectiveSuggestionsGap = compact ? 14.0 : suggestionsGap;
     final retry = connected ? null : onReconnect;
     final idle = connected || retry != null ? null : this.idle;
-    final subtitle = connected
-        ? themeStyle.localized(emptySpec.subtitle) ?? l10n.viewEmptySubtitle
-        : retry != null
-        ? l10n.commonEngineUnreachable
-        : idle != null
-        ? idle.message
-        : starting
-        ? (tidying ? l10n.phoneEngineTidyingFilesEllipsis : l10n.viewEmptyStarting)
-        : connecting
-        ? l10n.viewEmptyConnecting
-        : l10n.viewEmptyDisconnected;
+    final subtitle =
+        this.subtitle ??
+        (connected
+            ? themeStyle.localized(emptySpec.subtitle) ?? l10n.viewEmptySubtitle
+            : retry != null
+            ? l10n.commonEngineUnreachable
+            : idle != null
+            ? idle.message
+            : starting
+            ? (tidying ? l10n.phoneEngineTidyingFilesEllipsis : l10n.viewEmptyStarting)
+            : connecting
+            ? l10n.viewEmptyConnecting
+            : l10n.viewEmptyDisconnected);
 
     var order = 0;
     Widget enter(Widget child) => FadeSlideIn(index: order++, child: child);
@@ -306,7 +354,15 @@ class ChatEmptyState extends StatelessWidget {
               // The pet stands on the composer below: one mascot a screen,
               // so the still whale tail fades while the pet is drawn. Its
               // room stays, so nothing moves when the pet comes and goes.
-              if (emptySpec.heroStyle != ThemeHeroStyle.hidden)
+              // A page's own head stands where the whale tail does.
+              if (hero case final hero?)
+                enter(
+                  Padding(
+                    padding: EdgeInsets.only(bottom: compact ? 8 : 12),
+                    child: onLine(Align(alignment: blockAlign, child: hero)),
+                  ),
+                )
+              else if (emptySpec.heroStyle != ThemeHeroStyle.hidden)
                 enter(
                   Consumer(
                     builder: (context, ref, child) => AnimatedOpacity(
@@ -336,13 +392,13 @@ class ChatEmptyState extends StatelessWidget {
               enter(
                 onLine(
                   Text(
-                    themeStyle.localized(emptySpec.greeting) ?? greetingFor(now ?? chatClock()),
+                    title ?? themeStyle.localized(emptySpec.greeting) ?? greetingFor(now ?? chatClock()),
                     textAlign: textAlign,
                     style: greetingStyle,
                   ),
                 ),
               ),
-              if (emptySpec.showConnectedSubtitle || !connected) ...[
+              if (subtitle.isNotEmpty && (emptySpec.showConnectedSubtitle || !connected || this.subtitle != null)) ...[
                 const SizedBox(height: 4),
                 enter(
                   onLine(
@@ -487,14 +543,9 @@ class ChatEmptyState extends StatelessWidget {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       if (suggestions.isNotEmpty)
-        SuggestionCards(
-          suggestions: suggestions,
-          enabled: connected,
-          onSuggestion: onSuggestion,
-          firstIndex: order,
-        ),
+        SuggestionCards(suggestions: suggestions, enabled: connected, onSuggestion: onSuggestion, firstIndex: order),
       if (connected && tipList.isNotEmpty) ...[
-        const SizedBox(height: tipGap),
+        SizedBox(height: isDesktop ? 10 : tipGap),
         FadeSlideIn(
           index: order + suggestions.length,
           // The tip's bulb sits 10 inside its tap area.
@@ -541,6 +592,7 @@ class _CollapsibleSuggestionsState extends State<_CollapsibleSuggestions> {
       Feel.tick();
       setState(() => _open = !_open);
     }
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
