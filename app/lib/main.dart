@@ -59,6 +59,8 @@ Future<void> _startApp() async {
       child: const DshApp(),
     ),
   );
+  // Backup: once per launch, only while the engine is idle.
+  unawaited(const AutoBackup().runIfDue());
   _scheduleDeferredWarmup();
 }
 
